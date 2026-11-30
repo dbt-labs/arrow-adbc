@@ -98,7 +98,7 @@ func TestRunQueryRecoversExistingJobAfterDuplicateInsert(t *testing.T) {
 
 	ctx := context.WithValue(context.Background(), ContextKeyUseStorageApiDisabledClient, false)
 	for range 2 {
-		iterator, rows, err := runQuery(ctx, client, query, false, false, memory.DefaultAllocator)
+		iterator, rows, err := runQuery(ctx, client, query, false, false, 0, memory.DefaultAllocator)
 		if err != nil {
 			t.Fatalf("run query after duplicate insert: %v", err)
 		}
@@ -111,6 +111,54 @@ func TestRunQueryRecoversExistingJobAfterDuplicateInsert(t *testing.T) {
 	}
 	if len(submittedJobIDs) != 2 {
 		t.Fatalf("expected two distinct submitted job IDs, got %d", len(submittedJobIDs))
+	}
+}
+
+// A jobs.insert request that outlives the job creation timeout is sent again
+// with the same job ID, and the job the first request created is recovered.
+func TestRunQueryResendsTimedOutJobInsert(t *testing.T) {
+	var insertedJobIDs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		jobID := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		switch {
+		case r.Method == http.MethodPost:
+			var job struct {
+				JobReference struct {
+					JobID string `json:"jobId"`
+				} `json:"jobReference"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&job); err != nil {
+				t.Errorf("decode submitted job: %v", err)
+			}
+			insertedJobIDs = append(insertedJobIDs, job.JobReference.JobID)
+			if len(insertedJobIDs) == 1 {
+				<-r.Context().Done()
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+			_, _ = fmt.Fprint(w, `{"error":{"code":409,"message":"Already Exists: Job duplicate"}}`)
+		case strings.Contains(r.URL.Path, "/jobs/"):
+			_, _ = fmt.Fprintf(w, `{"configuration":{"query":{"query":"SELECT 1"}},"jobReference":{"projectId":"p","jobId":%q},"status":{"state":"DONE"}}`, jobID)
+		default:
+			t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := bigquery.NewClient(ctx, "p", option.WithEndpoint(srv.URL+"/bigquery/v2/"), option.WithHTTPClient(srv.Client()), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if _, _, err := runQuery(ctx, client, client.Query("SELECT 1"), true, false, 100*time.Millisecond, memory.DefaultAllocator); err != nil {
+		t.Fatalf("run query after a timed-out insert: %v", err)
+	}
+	if len(insertedJobIDs) != 2 || insertedJobIDs[0] != insertedJobIDs[1] {
+		t.Fatalf("want the timed-out insert resent with the same job ID, got %q", insertedJobIDs)
 	}
 }
 
@@ -144,7 +192,7 @@ func TestRunQueryFailedJob(t *testing.T) {
 			}
 			defer client.Close()
 
-			_, _, err = runQuery(ctx, client, client.Query("SELECT 1"), false, false, memory.DefaultAllocator)
+			_, _, err = runQuery(ctx, client, client.Query("SELECT 1"), false, false, 0, memory.DefaultAllocator)
 
 			var ae adbc.Error
 			tag := ""
