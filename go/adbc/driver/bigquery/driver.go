@@ -186,6 +186,11 @@ const (
 	// query job if it fails to run.
 	OptionBoolQueryLinkFailedJob = "adbc.bigquery.sql.query.link_failed_job"
 
+	// OptionStringLastUpdateJobID returns the job ID of the last successful
+	// ExecuteUpdate call. For bound parameters, it returns the final job ID.
+	// It is empty before execution, after a failure, or when no job ran.
+	OptionStringLastUpdateJobID = "adbc.bigquery.sql.query.last_update_job_id"
+
 	OptionStringCopyTableSource           = "adbc.bigquery.copy_table.source"
 	OptionStringCopyTableDestination      = "adbc.bigquery.copy_table.destination"
 	OptionStringCopyTableWriteDisposition = "adbc.bigquery.copy_table.write_disposition"
