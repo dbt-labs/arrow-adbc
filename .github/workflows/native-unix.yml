@@ -411,8 +411,11 @@ jobs:
       # XXX: https://github.com/actions/setup-go/issues/457
       # We can't use go-version-file for setup-go because it doesn't understand
       # the 'toolchain' parameter and staticcheck tends to need the latest Go
+      # `go mod tidy` drops the toolchain line when it matches the go line, so fall back to it.
       - id: toolchain
-        run: echo "GO_VERSION=$(sed -n 's/^toolchain go//p' go/adbc/go.mod)" >> "$GITHUB_OUTPUT"
+        run: |
+          version=$(sed -n 's/^toolchain go//p' go/adbc/go.mod)
+          echo "GO_VERSION=${version:-$(sed -n 's/^go //p' go/adbc/go.mod)}" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # actions/setup-go@v5
         with:
           go-version: ${{ steps.toolchain.outputs.GO_VERSION }}
