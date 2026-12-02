@@ -293,7 +293,7 @@ func (d *databaseImpl) initializeConnectionPool(ctx context.Context) (*sql.DB, e
 		return nil, err
 	}
 
-	db := sql.OpenDB(connector)
+	db := withoutIdleSessions(sql.OpenDB(connector))
 
 	// Test the connection
 	if err := d.pingPool(ctx, db); err != nil {
@@ -302,6 +302,14 @@ func (d *databaseImpl) initializeConnectionPool(ctx context.Context) (*sql.DB, e
 	}
 
 	return db, nil
+}
+
+// withoutIdleSessions closes a session when its connection closes, so neither
+// its state (USE CATALOG) nor a session the server lost (a cluster restart)
+// reaches the next connection. The connector keeps the login.
+func withoutIdleSessions(db *sql.DB) *sql.DB {
+	db.SetMaxIdleConns(0)
+	return db
 }
 
 // pingPool verifies the pool can open a session and run a trivial query.
