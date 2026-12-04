@@ -68,13 +68,18 @@ func checkContext(ctx context.Context, maybeErr error) error {
 
 // queryOptions controls how runQuery starts a query and reads its results.
 type queryOptions struct {
-	linkFailedJob bool
+	jobCreationMode string
+	linkFailedJob   bool
 	// storage reads results larger than inlineRowLimit. Nil reads every page
 	// inline.
 	storage *storageReader
 }
 
 func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, executeUpdate bool, opts queryOptions, alloc memory.Allocator) (bigquery.ArrowIterator, int64, error) {
+	if !executeUpdate && usesJobsQuery(opts.jobCreationMode) && canUseJobsQuery(&query.QueryConfig) {
+		return runJobsQuery(ctx, client, query, opts, alloc)
+	}
+
 	// A Query can be reused for bound parameter rows. Give every execution its
 	// own ID, then reuse that ID only to recover a duplicate insert response.
 	query.JobID = "adbc-" + uuid.NewString()
@@ -100,11 +105,7 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 	}
 	var jobErr *bigquery.Error
 	if errors.As(status.Err(), &jobErr) && slices.Contains(jobRetryReasons, jobErr.Reason) {
-		err := adbc.Error{
-			Code:    adbc.StatusInternal,
-			Msg:     fmt.Sprintf("%s: %s", jobErr.Reason, jobErr.Message),
-			Details: []adbc.ErrorDetail{&adbc.TextErrorDetail{Name: ErrorDetailJobErrorReason, Detail: jobErr.Reason}},
-		}
+		err := jobErrorWithReason(jobErr.Reason, jobErr.Message)
 		if opts.linkFailedJob {
 			err.Msg += fmt.Sprintf(" (Query: %s)", link)
 		}
@@ -118,6 +119,8 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 		return nil, -1, err
 	}
 
+	// jobs.query results come with a cached first page, which a page size
+	// would discard. These don't.
 	iter.PageInfo().MaxSize = inlineRowLimit
 	arrowIterator, err := readQueryResults(ctx, job, iter, opts.storage, query.Q, alloc)
 	if err != nil {
@@ -133,6 +136,92 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 	return arrowIterator, totalRows, nil
 }
 
+// runJobsQuery runs query with jobs.query, which creates the job, waits for
+// it and returns the first results page in one call.
+func runJobsQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, opts queryOptions, alloc memory.Allocator) (bigquery.ArrowIterator, int64, error) {
+	// The library only uses jobs.query when it may pick the job ID.
+	query.JobID = ""
+	// jobs.query doesn't fall back to the client location like jobs.insert.
+	if query.Location == "" {
+		query.Location = client.Location
+	}
+	iter, err := query.Read(ctx)
+	if err != nil {
+		var apiErr *googleapi.Error
+		if errors.As(err, &apiErr) && len(apiErr.Errors) > 0 && slices.Contains(jobRetryReasons, apiErr.Errors[0].Reason) {
+			return nil, -1, jobErrorWithReason(apiErr.Errors[0].Reason, apiErr.Errors[0].Message)
+		}
+		return nil, -1, err
+	}
+
+	// job is nil when BigQuery ran the query without one.
+	job := iter.SourceJob()
+	arrowIterator, err := readQueryResults(ctx, job, iter, opts.storage, query.Q, alloc)
+	if err != nil {
+		if job != nil && opts.linkFailedJob {
+			return nil, -1, fmt.Errorf("%w (Query: %s)", err, jobLink(job))
+		}
+		return nil, -1, err
+	}
+	if job != nil {
+		query.JobID = job.ID()
+	} else {
+		query.JobID = iter.QueryID()
+	}
+	return arrowIterator, int64(iter.TotalRows), nil
+}
+
+func validateJobCreationMode(mode string) error {
+	switch mode {
+	case OptionValueJobCreationModeRequired, OptionValueJobCreationModeQuery, OptionValueJobCreationModeOptional:
+		return nil
+	}
+	return adbc.Error{
+		Code: adbc.StatusInvalidArgument,
+		Msg: fmt.Sprintf("invalid value for %s: %q, expected %q, %q or %q", OptionStringQueryJobCreationMode, mode,
+			OptionValueJobCreationModeRequired, OptionValueJobCreationModeQuery, OptionValueJobCreationModeOptional),
+	}
+}
+
+func jobCreationModeOrDefault(mode string) string {
+	if mode == "" {
+		return OptionValueJobCreationModeRequired
+	}
+	return mode
+}
+
+func usesJobsQuery(mode string) bool {
+	return mode == OptionValueJobCreationModeQuery || mode == OptionValueJobCreationModeOptional
+}
+
+// canUseJobsQuery mirrors the configs Query.Read sends with jobs.insert
+// instead of jobs.query. Query.Read also rejects dry runs.
+func canUseJobsQuery(cfg *bigquery.QueryConfig) bool {
+	return !cfg.DryRun &&
+		cfg.Dst == nil &&
+		cfg.TableDefinitions == nil &&
+		cfg.CreateDisposition == "" &&
+		cfg.WriteDisposition == "" &&
+		(cfg.Priority == "" || cfg.Priority == bigquery.InteractivePriority) &&
+		!cfg.UseLegacySQL &&
+		cfg.MaxBillingTier == 0 &&
+		cfg.TimePartitioning == nil &&
+		cfg.RangePartitioning == nil &&
+		cfg.Clustering == nil &&
+		cfg.DestinationEncryptionConfig == nil &&
+		cfg.SchemaUpdateOptions == nil &&
+		cfg.JobTimeout == 0 &&
+		!cfg.Continuous
+}
+
+func jobErrorWithReason(reason, message string) adbc.Error {
+	return adbc.Error{
+		Code:    adbc.StatusInternal,
+		Msg:     fmt.Sprintf("%s: %s", reason, message),
+		Details: []adbc.ErrorDetail{&adbc.TextErrorDetail{Name: ErrorDetailJobErrorReason, Detail: reason}},
+	}
+}
+
 // jobLink builds a console link to job.
 // The project id, location, and job id are all URL-safe:
 // Project id and job id can only contain URL safe characters: https://cloud.google.com/bigquery/docs/reference/rest/v2/JobReference
@@ -146,15 +235,24 @@ func jobLink(job *bigquery.Job) string {
 const inlineRowLimit = 10000
 
 // readQueryResults reads results inline from iter, which must not use the
-// Storage Read API. Larger results go to storage.
+// Storage Read API. Larger results go to storage. job is nil when the query
+// ran without one.
 func readQueryResults(ctx context.Context, job *bigquery.Job, iter *bigquery.RowIterator, storage *storageReader, sql string, alloc memory.Allocator) (bigquery.ArrowIterator, error) {
-	if storage != nil && iter.TotalRows > inlineRowLimit {
+	large := func() bool { return storage != nil && job != nil && iter.TotalRows > inlineRowLimit }
+	// Jobs we waited for already know their row count.
+	if large() {
 		return storage.read(ctx, job, sql, iter.Schema)
 	}
 
 	rows, err := newRowArrowIterator(iter, alloc)
 	if err != nil {
 		return nil, err
+	}
+	iter.PageInfo().MaxSize = inlineRowLimit
+	// jobs.query reports the row count with its first page. Keep results
+	// that fit on that page.
+	if large() && iter.PageInfo().Token != "" {
+		return storage.read(ctx, job, sql, iter.Schema)
 	}
 	if rows.empty() {
 		// Keep the schema zero-row results have always had.

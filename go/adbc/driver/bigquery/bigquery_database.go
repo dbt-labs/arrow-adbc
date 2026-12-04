@@ -58,6 +58,8 @@ type databaseImpl struct {
 	// datasetID is the schema
 	datasetID string
 	tableID   string
+
+	jobCreationMode string
 }
 
 func (d *databaseImpl) Open(ctx context.Context) (adbc.Connection, error) {
@@ -87,6 +89,7 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.Connection, error) {
 		resultRecordBufferSize:          defaultQueryResultBufferSize,
 		prefetchConcurrency:             defaultQueryPrefetchConcurrency,
 		quotaProject:                    d.quotaProject,
+		jobCreationMode:                 d.jobCreationMode,
 	}
 
 	err := conn.newClient(ctx)
@@ -132,6 +135,8 @@ func (d *databaseImpl) GetOption(key string) (string, error) {
 		return d.apiEndpoint, nil
 	case OptionStringLocation:
 		return d.location, nil
+	case OptionStringQueryJobCreationMode:
+		return jobCreationModeOrDefault(d.jobCreationMode), nil
 	case OptionStringProjectID:
 		return d.projectID, nil
 	case OptionStringDatasetID:
@@ -217,6 +222,11 @@ func (d *databaseImpl) SetOption(key string, value string) error {
 		d.apiEndpoint = value
 	case OptionStringLocation:
 		d.location = value
+	case OptionStringQueryJobCreationMode:
+		if err := validateJobCreationMode(value); err != nil {
+			return err
+		}
+		d.jobCreationMode = value
 	case OptionStringImpersonateTargetPrincipal:
 		d.impersonateTargetPrincipal = value
 	case OptionStringImpersonateScopes:

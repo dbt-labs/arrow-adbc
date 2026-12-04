@@ -70,6 +70,7 @@ type statement struct {
 	resultRecordBufferSize      int
 	prefetchConcurrency         int
 	useStorageApiDisabledClient bool
+	jobCreationMode             string
 
 	// Ingest related fields
 	ingestPath          string
@@ -223,6 +224,8 @@ func (st *statement) GetOption(key string) (string, error) {
 		return strconv.FormatBool(st.linkFailedJob), nil
 	case OptionBoolUseStorageApiDisabledClient:
 		return strconv.FormatBool(st.useStorageApiDisabledClient), nil
+	case OptionStringQueryJobCreationMode:
+		return jobCreationModeOrDefault(st.jobCreationMode), nil
 	case OptionStringIngestFileDelimiter:
 		return st.ingestFileDelimiter, nil
 	case OptionStringIngestPath:
@@ -492,6 +495,11 @@ func (st *statement) SetOption(key string, v string) error {
 			return err
 		}
 		return nil
+	case OptionStringQueryJobCreationMode:
+		if err := validateJobCreationMode(v); err != nil {
+			return err
+		}
+		st.jobCreationMode = v
 	default:
 		return adbc.Error{
 			Code: adbc.StatusInvalidArgument,
@@ -684,7 +692,7 @@ func (st *statement) query() *bigquery.Query {
 }
 
 func (st *statement) queryOptions() queryOptions {
-	opts := queryOptions{linkFailedJob: st.linkFailedJob}
+	opts := queryOptions{jobCreationMode: st.jobCreationMode, linkFailedJob: st.linkFailedJob}
 	if !st.useStorageApiDisabledClient {
 		opts.storage = &storageReader{client: st.cnxn.client, readClient: st.cnxn.storageReadClient}
 	}
@@ -694,6 +702,9 @@ func (st *statement) queryOptions() queryOptions {
 // queryClient reads results inline. queryOptions reads larger results with
 // the Storage Read API.
 func (st *statement) queryClient() *bigquery.Client {
+	if st.jobCreationMode == OptionValueJobCreationModeOptional && st.cnxn.clientJobOptional != nil {
+		return st.cnxn.clientJobOptional
+	}
 	if st.cnxn.clientStorageApiDisabled != nil {
 		return st.cnxn.clientStorageApiDisabled
 	}

@@ -93,14 +93,17 @@ type connectionImpl struct {
 
 	resultRecordBufferSize int
 	prefetchConcurrency    int
+	jobCreationMode        string
 
 	getObjectsSkipTableMetadata bool
 
 	client                   *bigquery.Client
 	clientStorageApiDisabled *bigquery.Client // Client without Storage API for queries that use pseudo-columns like _PARTITIONDATE and _PARTITIONTIME
-	authOpts                 []option.ClientOption
-	readClientMu             sync.Mutex
-	readClient               *bqstorage.BigQueryReadClient
+	// clientJobOptional lets BigQuery run short queries without a job.
+	clientJobOptional *bigquery.Client
+	authOpts          []option.ClientOption
+	readClientMu      sync.Mutex
+	readClient        *bqstorage.BigQueryReadClient
 	// tablesService is a REST client used to call tables.list directly:
 	// bigquery.Client's table iterator does not return the table type, which
 	// GetObjects needs (see listTablesWithoutMetadata). Initialized lazily on
@@ -547,7 +550,7 @@ func (c *connectionImpl) Rollback(_ context.Context) error {
 // Close closes this connection and releases any associated resources.
 func (c *connectionImpl) Close() error {
 	var errs []error
-	for _, client := range []*bigquery.Client{c.client, c.clientStorageApiDisabled} {
+	for _, client := range []*bigquery.Client{c.client, c.clientStorageApiDisabled, c.clientJobOptional} {
 		if client != nil {
 			errs = append(errs, client.Close())
 		}
@@ -695,6 +698,7 @@ func (c *connectionImpl) NewStatement() (adbc.Statement, error) {
 		parameterMode:          OptionValueQueryParameterModePositional,
 		resultRecordBufferSize: c.resultRecordBufferSize,
 		prefetchConcurrency:    c.prefetchConcurrency,
+		jobCreationMode:        c.jobCreationMode,
 		queryConfig: bigquery.QueryConfig{
 			DefaultProjectID: c.catalog,
 			DefaultDatasetID: c.dbSchema,
@@ -732,6 +736,8 @@ func (c *connectionImpl) GetOption(key string) (string, error) {
 		return c.dbSchema, nil
 	case OptionStringTableID:
 		return c.tableID, nil
+	case OptionStringQueryJobCreationMode:
+		return jobCreationModeOrDefault(c.jobCreationMode), nil
 	case OptionStringImpersonateLifetime:
 		if c.impersonateLifetime == 0 {
 			// If no lifetime is set but impersonation is enabled, return the default
@@ -781,6 +787,11 @@ func (c *connectionImpl) SetOption(key string, value string) error {
 		c.dbSchema = value
 	case OptionStringTableID:
 		c.tableID = value
+	case OptionStringQueryJobCreationMode:
+		if err := validateJobCreationMode(value); err != nil {
+			return err
+		}
+		c.jobCreationMode = value
 	case OptionStringImpersonateTargetPrincipal:
 		c.impersonateTargetPrincipal = value
 	case OptionStringImpersonateDelegates:
@@ -1031,6 +1042,14 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	}
 	c.clientStorageApiDisabled = client
 
+	jobOptional, err := bigquery.NewClient(ctx, c.catalog, append(restOptions, bigquery.WithDefaultJobCreationMode(bigquery.JobCreationModeOptional))...)
+	if err != nil {
+		return err
+	}
+	if c.location != "" {
+		jobOptional.Location = c.location
+	}
+	c.clientJobOptional = jobOptional
 	c.authOpts = authOptions
 
 	return nil

@@ -255,3 +255,160 @@ func TestEmptyArrowIteratorRangeColumn(t *testing.T) {
 		t.Errorf("expected no records")
 	}
 }
+
+// newJobsQueryServer answers jobs.query with resp and fails any other request.
+// It records each jobs.query request body.
+func newJobsQueryServer(t *testing.T, status int, resp string, opts ...option.ClientOption) (*bigquery.Client, *[]map[string]any) {
+	var reqs []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/queries") {
+			t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode jobs.query request: %v", err)
+		}
+		reqs = append(reqs, req)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(resp))
+	}))
+	t.Cleanup(srv.Close)
+	opts = append([]option.ClientOption{option.WithEndpoint(srv.URL + "/bigquery/v2/"), option.WithHTTPClient(srv.Client()), option.WithoutAuthentication()}, opts...)
+	client, err := bigquery.NewClient(context.Background(), "p", opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client, &reqs
+}
+
+func TestRunQueryWithJobsQuery(t *testing.T) {
+	const page = `"jobComplete":true,"totalRows":"2","schema":{"fields":[{"name":"x","type":"INTEGER"}]},"rows":[{"f":[{"v":"1"}]},{"f":[{"v":"2"}]}]`
+	cases := []struct {
+		name, mode, resp, wantID, wantCreation string
+		clientOpts                             []option.ClientOption
+	}{
+		{
+			name:   "job",
+			mode:   OptionValueJobCreationModeQuery,
+			resp:   `{"jobReference":{"projectId":"p","jobId":"job_1","location":"US"},"queryId":"q_1",` + page + `}`,
+			wantID: "job_1",
+		},
+		{
+			name:         "no job",
+			mode:         OptionValueJobCreationModeOptional,
+			resp:         `{"queryId":"q_1",` + page + `}`,
+			wantID:       "q_1",
+			wantCreation: "JOB_CREATION_OPTIONAL",
+			clientOpts:   []option.ClientOption{bigquery.WithDefaultJobCreationMode(bigquery.JobCreationModeOptional)},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, reqs := newJobsQueryServer(t, http.StatusOK, tc.resp, tc.clientOpts...)
+			query := client.Query("SELECT x")
+			query.Labels = map[string]string{"k": "v"}
+			opts := queryOptions{jobCreationMode: tc.mode, storage: &storageReader{client: client}}
+
+			it, n, err := runQuery(context.Background(), client, query, false, opts, memory.DefaultAllocator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != 2 || query.JobID != tc.wantID {
+				t.Fatalf("got %d rows and ID %q, want 2 and %q", n, query.JobID, tc.wantID)
+			}
+			rdr, err := ipcReaderFromArrowIterator(it, memory.DefaultAllocator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rdr.Release()
+			rows := 0
+			for rdr.Next() {
+				rows += int(rdr.RecordBatch().NumRows())
+			}
+			if rdr.Err() != nil || rows != 2 {
+				t.Fatalf("read %d rows: %v", rows, rdr.Err())
+			}
+
+			if len(*reqs) != 1 {
+				t.Fatalf("want one jobs.query request, got %d", len(*reqs))
+			}
+			req := (*reqs)[0]
+			if got, _ := req["jobCreationMode"].(string); got != tc.wantCreation {
+				t.Errorf("jobCreationMode = %q, want %q", got, tc.wantCreation)
+			}
+			if labels, _ := req["labels"].(map[string]any); labels["k"] != "v" {
+				t.Errorf("labels = %v, want k=v", req["labels"])
+			}
+		})
+	}
+}
+
+// jobs.query reports a failed job as an API error. Retryable reasons are
+// tagged like failed jobs from jobs.insert.
+func TestRunQueryWithJobsQueryFailedJob(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		status int
+	}{{"backendError", http.StatusInternalServerError}, {"invalidQuery", http.StatusBadRequest}} {
+		t.Run(tc.reason, func(t *testing.T) {
+			resp := fmt.Sprintf(`{"error":{"code":%d,"message":"injected","errors":[{"reason":%q,"message":"injected"}]}}`, tc.status, tc.reason)
+			client, _ := newJobsQueryServer(t, tc.status, resp)
+			// The library retries backendError until the context ends.
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+
+			opts := queryOptions{jobCreationMode: OptionValueJobCreationModeQuery}
+			_, _, err := runQuery(ctx, client, client.Query("SELECT 1"), false, opts, memory.DefaultAllocator)
+
+			var ae adbc.Error
+			tag := ""
+			if errors.As(err, &ae) && len(ae.Details) == 1 && ae.Details[0].Key() == ErrorDetailJobErrorReason {
+				v, _ := ae.Details[0].Serialize()
+				tag = string(v)
+			}
+			want := tc.reason
+			if tc.reason == "invalidQuery" {
+				want = ""
+			}
+			if err == nil || tag != want {
+				t.Fatalf("want tag %q, got %q: %v", want, tag, err)
+			}
+		})
+	}
+}
+
+// Configs jobs.query can't run fall back to jobs.insert.
+func TestRunQueryJobsQueryFallback(t *testing.T) {
+	if canUseJobsQuery(&bigquery.QueryConfig{DryRun: true}) {
+		t.Error("dry runs must use jobs.insert")
+	}
+	if !canUseJobsQuery(&bigquery.QueryConfig{Labels: map[string]string{"k": "v"}, DisableQueryCache: true}) {
+		t.Error("labels and cache settings work with jobs.query")
+	}
+
+	// newPagingServer fails on jobs.query requests.
+	client := newPagingServer(t, 3)
+	query := client.Query("SELECT x, s")
+	query.UseLegacySQL = true
+	opts := queryOptions{jobCreationMode: OptionValueJobCreationModeQuery}
+	_, n, err := runQuery(context.Background(), client, query, false, opts, memory.DefaultAllocator)
+	if err != nil || n != 3 || !strings.HasPrefix(query.JobID, "adbc-") {
+		t.Fatalf("got %d rows, job %q: %v", n, query.JobID, err)
+	}
+}
+
+func TestValidateJobCreationMode(t *testing.T) {
+	for _, mode := range []string{"required", "query", "optional"} {
+		if err := validateJobCreationMode(mode); err != nil {
+			t.Errorf("%s: %v", mode, err)
+		}
+	}
+	var ae adbc.Error
+	if err := validateJobCreationMode("sometimes"); !errors.As(err, &ae) || ae.Code != adbc.StatusInvalidArgument {
+		t.Errorf("want InvalidArgument, got %v", err)
+	}
+}

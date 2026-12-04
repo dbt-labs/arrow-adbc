@@ -53,21 +53,23 @@ type storageReader struct {
 func (s *storageReader) read(ctx context.Context, job *bigquery.Job, sql string, schema bigquery.Schema) (bigquery.ArrowIterator, error) {
 	dst := destinationTable(job)
 	if dst == nil {
-		// Scripts have no destination table. The library finds the child
-		// job that holds the results. job came from a client without the
-		// Storage Read API, so fetch it again with client.
+		// Jobs from jobs.query don't include their configuration.
 		full, err := s.client.JobFromProject(ctx, job.ProjectID(), job.ID(), job.Location())
 		if err != nil {
 			return nil, err
 		}
-		iter, err := full.Read(ctx)
-		if err != nil {
-			return nil, err
+		if dst = destinationTable(full); dst == nil {
+			// Scripts have no destination table. The library finds the child
+			// job that holds the results.
+			iter, err := full.Read(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if !iter.IsAccelerated() {
+				return nil, fmt.Errorf("Storage API is not available for query: %s", jobLink(job))
+			}
+			return iter.ArrowIterator()
 		}
-		if !iter.IsAccelerated() {
-			return nil, fmt.Errorf("Storage API is not available for query: %s", jobLink(job))
-		}
-		return iter.ArrowIterator()
 	}
 	if s.readClient == nil {
 		return nil, fmt.Errorf("Storage API is not available for query: %s", jobLink(job))

@@ -103,6 +103,26 @@ const (
 	// keep larger results off the Storage Read API.
 	OptionBoolUseStorageApiDisabledClient = "adbc.bigquery.sql.query.use_storage_api_disabled_client"
 
+	// OptionStringQueryJobCreationMode selects how a query that returns rows is
+	// started. It can be set on the database, connection or statement.
+	//
+	//   - OptionValueJobCreationModeRequired (default): insert a job with
+	//     jobs.insert, wait for it, then read its results.
+	//   - OptionValueJobCreationModeQuery: run the query with jobs.query, which
+	//     creates the job, waits for it and returns the first results page in
+	//     one call. BIGQUERY:query_id is the job ID.
+	//   - OptionValueJobCreationModeOptional: like query, but BigQuery may skip
+	//     creating a job for short queries. BIGQUERY:query_id is then the
+	//     query ID, which jobs APIs and the console don't accept.
+	//
+	// Dry runs, and configs that jobs.query doesn't support (destination
+	// table, dispositions, batch priority, legacy SQL, job timeout, and
+	// similar), always use jobs.insert. So does ExecuteUpdate.
+	OptionStringQueryJobCreationMode   = "adbc.bigquery.sql.query.job_creation_mode"
+	OptionValueJobCreationModeRequired = "required"
+	OptionValueJobCreationModeQuery    = "query"
+	OptionValueJobCreationModeOptional = "optional"
+
 	defaultQueryResultBufferSize    = 200
 	defaultQueryPrefetchConcurrency = 10
 
