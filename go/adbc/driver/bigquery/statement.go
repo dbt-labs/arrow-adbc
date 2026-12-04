@@ -131,6 +131,8 @@ type statement struct {
 
 	// Wrap errors with a link to failed job
 	linkFailedJob bool
+
+	jobCreationTimeout time.Duration
 }
 
 func (st *statement) GetOptionBytes(key string) ([]byte, error) {
@@ -300,6 +302,8 @@ func (st *statement) GetOptionInt(key string) (int64, error) {
 		return st.queryConfig.MaxBytesBilled, nil
 	case OptionIntQueryJobTimeout:
 		return st.queryConfig.JobTimeout.Milliseconds(), nil
+	case OptionIntQueryJobCreationTimeout:
+		return st.jobCreationTimeout.Milliseconds(), nil
 	case OptionIntQueryResultBufferSize:
 		return int64(st.resultRecordBufferSize), nil
 	case OptionIntQueryPrefetchConcurrency:
@@ -513,6 +517,8 @@ func (st *statement) SetOptionInt(key string, value int64) error {
 		st.queryConfig.MaxBytesBilled = value
 	case OptionIntQueryJobTimeout:
 		st.queryConfig.JobTimeout = time.Duration(value) * time.Millisecond
+	case OptionIntQueryJobCreationTimeout:
+		st.jobCreationTimeout = time.Duration(value) * time.Millisecond
 	case OptionIntQueryResultBufferSize:
 		st.resultRecordBufferSize = int(value)
 		return nil
@@ -600,7 +606,7 @@ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int6
 	}
 
 	ctx = context.WithValue(ctx, ContextKeyUseStorageApiDisabledClient, st.useStorageApiDisabledClient)
-	return newRecordReader(ctx, st.queryClient(), st.query(), rdr, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st.linkFailedJob)
+	return newRecordReader(ctx, st.queryClient(), st.query(), rdr, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st.linkFailedJob, st.jobCreationTimeout)
 }
 
 // ExecuteUpdate executes a statement that does not generate a result
@@ -612,7 +618,7 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 	}
 
 	if boundParameters == nil {
-		_, totalRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
+		_, totalRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.jobCreationTimeout, st.alloc)
 		if err != nil {
 			return -1, err
 		}
@@ -630,7 +636,7 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 					st.queryConfig.Parameters = parameters
 				}
 
-				_, currentRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
+				_, currentRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.jobCreationTimeout, st.alloc)
 				if err != nil {
 					return -1, err
 				}

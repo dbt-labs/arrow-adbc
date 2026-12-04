@@ -68,12 +68,27 @@ func checkContext(ctx context.Context, maybeErr error) error {
 	return ctx.Err()
 }
 
-func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, executeUpdate bool, linkFailedJob bool, alloc memory.Allocator) (bigquery.ArrowIterator, int64, error) {
+func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, executeUpdate bool, linkFailedJob bool, jobCreationTimeout time.Duration, alloc memory.Allocator) (bigquery.ArrowIterator, int64, error) {
 	// A Query can be reused for bound parameter rows. Give every execution its
 	// own ID, then reuse that ID only to recover a duplicate insert response.
 	query.JobID = "adbc-" + uuid.NewString()
 
-	job, err := query.Run(ctx)
+	// Matches dbt-bigquery, whose per-request timeout is retried within a
+	// 10-minute deadline.
+	var job *bigquery.Job
+	var err error
+	for deadline := time.Now().Add(10 * time.Minute); ; {
+		runCtx, cancel := ctx, func() {}
+		if jobCreationTimeout > 0 {
+			runCtx, cancel = context.WithTimeout(ctx, jobCreationTimeout)
+		}
+		job, err = query.Run(runCtx)
+		timedOut := err != nil && ctx.Err() == nil && errors.Is(runCtx.Err(), context.DeadlineExceeded)
+		cancel()
+		if !timedOut || time.Now().After(deadline) {
+			break
+		}
+	}
 	var apiErr *googleapi.Error
 	if errors.As(err, &apiErr) && apiErr.Code == http.StatusConflict {
 		job, err = client.JobFromIDLocation(ctx, query.JobID, query.Location)
@@ -164,8 +179,8 @@ func getQueryParameter(values arrow.RecordBatch, row int, parameterMode string) 
 	return parameters, nil
 }
 
-func runPlainQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, alloc memory.Allocator, resultRecordBufferSize int, linkFailedJob bool) (bigqueryRdr *reader, totalRows int64, err error) {
-	arrowIterator, totalRows, err := runQuery(ctx, client, query, false, linkFailedJob, alloc)
+func runPlainQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, alloc memory.Allocator, resultRecordBufferSize int, linkFailedJob bool, jobCreationTimeout time.Duration) (bigqueryRdr *reader, totalRows int64, err error) {
+	arrowIterator, totalRows, err := runQuery(ctx, client, query, false, linkFailedJob, jobCreationTimeout, alloc)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -211,7 +226,7 @@ func runPlainQuery(ctx context.Context, client *bigquery.Client, query *bigquery
 	return bigqueryRdr, totalRows, nil
 }
 
-func queryRecordWithSchemaCallback(ctx context.Context, group *errgroup.Group, client *bigquery.Client, query *bigquery.Query, rec arrow.RecordBatch, ch chan arrow.RecordBatch, parameterMode string, alloc memory.Allocator, rdrSchema func(schema *arrow.Schema), linkFailedJob bool) (int64, error) {
+func queryRecordWithSchemaCallback(ctx context.Context, group *errgroup.Group, client *bigquery.Client, query *bigquery.Query, rec arrow.RecordBatch, ch chan arrow.RecordBatch, parameterMode string, alloc memory.Allocator, rdrSchema func(schema *arrow.Schema), linkFailedJob bool, jobCreationTimeout time.Duration) (int64, error) {
 	totalRows := int64(-1)
 	for i := 0; i < int(rec.NumRows()); i++ {
 		parameters, err := getQueryParameter(rec, i, parameterMode)
@@ -222,7 +237,7 @@ func queryRecordWithSchemaCallback(ctx context.Context, group *errgroup.Group, c
 			query.Parameters = parameters
 		}
 
-		arrowIterator, rows, err := runQuery(ctx, client, query, false, linkFailedJob, alloc)
+		arrowIterator, rows, err := runQuery(ctx, client, query, false, linkFailedJob, jobCreationTimeout, alloc)
 		if err != nil {
 			return -1, err
 		}
@@ -248,9 +263,9 @@ func queryRecordWithSchemaCallback(ctx context.Context, group *errgroup.Group, c
 
 // kicks off a goroutine for each endpoint and returns a reader which
 // gathers all of the records as they come in.
-func newRecordReader(ctx context.Context, client *bigquery.Client, query *bigquery.Query, boundParameters array.RecordReader, parameterMode string, alloc memory.Allocator, resultRecordBufferSize, prefetchConcurrency int, linkFailedJob bool) (bigqueryRdr *reader, totalRows int64, err error) {
+func newRecordReader(ctx context.Context, client *bigquery.Client, query *bigquery.Query, boundParameters array.RecordReader, parameterMode string, alloc memory.Allocator, resultRecordBufferSize, prefetchConcurrency int, linkFailedJob bool, jobCreationTimeout time.Duration) (bigqueryRdr *reader, totalRows int64, err error) {
 	if boundParameters == nil {
-		return runPlainQuery(ctx, client, query, alloc, resultRecordBufferSize, linkFailedJob)
+		return runPlainQuery(ctx, client, query, alloc, resultRecordBufferSize, linkFailedJob, jobCreationTimeout)
 	}
 	defer boundParameters.Release()
 
@@ -288,7 +303,7 @@ func newRecordReader(ctx context.Context, client *bigquery.Client, query *bigque
 		// we don't need to call rec.Retain() here and call call rec.Release() in queryRecordWithSchemaCallback
 		batchRows, err := queryRecordWithSchemaCallback(ctx, group, client, query, rec, ch, parameterMode, alloc, func(schema *arrow.Schema) {
 			bigqueryRdr.schema = schema
-		}, linkFailedJob)
+		}, linkFailedJob, jobCreationTimeout)
 		if err != nil {
 			return nil, -1, err
 		}

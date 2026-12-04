@@ -86,6 +86,7 @@ const (
 	OptionBoolQueryDryRun              = "adbc.bigquery.sql.query.dry_run"
 	OptionBoolQueryCreateSession       = "adbc.bigquery.sql.query.create_session"
 	OptionIntQueryJobTimeout           = "adbc.bigquery.sql.query.job_timeout"
+	OptionIntQueryJobCreationTimeout   = "adbc.bigquery.sql.query.job_creation_timeout"
 	// OptionStringQueryReservation specifies the BigQuery reservation to use for query
 	// execution. The value must be a full reservation resource path of the form
 	// "projects/<project>/locations/<location>/reservations/<reservation>".
