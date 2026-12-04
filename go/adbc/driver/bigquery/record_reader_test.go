@@ -96,9 +96,9 @@ func TestRunQueryRecoversExistingJobAfterDuplicateInsert(t *testing.T) {
 	query := client.Query("SELECT 1")
 	query.Location = location
 
-	ctx := context.WithValue(context.Background(), ContextKeyUseStorageApiDisabledClient, false)
+	ctx := context.Background()
 	for range 2 {
-		iterator, rows, err := runQuery(ctx, client, query, false, false, memory.DefaultAllocator)
+		iterator, rows, err := runQuery(ctx, client, query, false, queryOptions{}, memory.DefaultAllocator)
 		if err != nil {
 			t.Fatalf("run query after duplicate insert: %v", err)
 		}
@@ -144,7 +144,7 @@ func TestRunQueryFailedJob(t *testing.T) {
 			}
 			defer client.Close()
 
-			_, _, err = runQuery(ctx, client, client.Query("SELECT 1"), false, false, memory.DefaultAllocator)
+			_, _, err = runQuery(ctx, client, client.Query("SELECT 1"), false, queryOptions{}, memory.DefaultAllocator)
 
 			var ae adbc.Error
 			tag := ""

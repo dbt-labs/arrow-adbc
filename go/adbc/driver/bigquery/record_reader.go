@@ -26,10 +26,8 @@ import (
 	"net/http"
 	"slices"
 	"sync/atomic"
-	"time"
 
 	"cloud.google.com/go/bigquery"
-	"cloud.google.com/go/civil"
 
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
@@ -68,7 +66,15 @@ func checkContext(ctx context.Context, maybeErr error) error {
 	return ctx.Err()
 }
 
-func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, executeUpdate bool, linkFailedJob bool, alloc memory.Allocator) (bigquery.ArrowIterator, int64, error) {
+// queryOptions controls how runQuery starts a query and reads its results.
+type queryOptions struct {
+	linkFailedJob bool
+	// storage reads results larger than inlineRowLimit. Nil reads every page
+	// inline.
+	storage *storageReader
+}
+
+func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, executeUpdate bool, opts queryOptions, alloc memory.Allocator) (bigquery.ArrowIterator, int64, error) {
 	// A Query can be reused for bound parameter rows. Give every execution its
 	// own ID, then reuse that ID only to recover a duplicate insert response.
 	query.JobID = "adbc-" + uuid.NewString()
@@ -85,10 +91,7 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 		return nil, 0, nil
 	}
 
-	// The project id, location, and job id are all URL-safe:
-	// Project id and job id can only contain URL safe characters: https://cloud.google.com/bigquery/docs/reference/rest/v2/JobReference
-	// Locations are also URL-safe, listed here: https://cloud.google.com/bigquery/docs/locations
-	jobLink := fmt.Sprintf("https://console.cloud.google.com/bigquery?project=%s&j=bq:%s:%s&page=queryresults", job.ProjectID(), job.Location(), job.ID())
+	link := jobLink(job)
 	// Return terminal failures before Job.Read gets stuck polling them.
 	// The client decides whether to retry
 	status, err := waitForQueryJob(ctx, job)
@@ -102,47 +105,62 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 			Msg:     fmt.Sprintf("%s: %s", jobErr.Reason, jobErr.Message),
 			Details: []adbc.ErrorDetail{&adbc.TextErrorDetail{Name: ErrorDetailJobErrorReason, Detail: jobErr.Reason}},
 		}
-		if linkFailedJob {
-			err.Msg += fmt.Sprintf(" (Query: %s)", jobLink)
+		if opts.linkFailedJob {
+			err.Msg += fmt.Sprintf(" (Query: %s)", link)
 		}
 		return nil, -1, err
 	}
 	iter, err := job.Read(ctx)
 	if err != nil {
-		if linkFailedJob {
-			return nil, -1, fmt.Errorf("%w (Query: %s)", err, jobLink)
+		if opts.linkFailedJob {
+			return nil, -1, fmt.Errorf("%w (Query: %s)", err, link)
 		}
 		return nil, -1, err
 	}
 
-	var arrowIterator bigquery.ArrowIterator
-	useLegacyAPI := ctx.Value(ContextKeyUseStorageApiDisabledClient).(bool)
-	if iter.TotalRows > 0 {
-		if !useLegacyAPI {
-			if !iter.IsAccelerated() {
-				return nil, -1, fmt.Errorf("Storage API is not available for query: %s", jobLink)
-			}
-			// Storage API is available, use it
-			if arrowIterator, err = iter.ArrowIterator(); err != nil {
-				if linkFailedJob {
-					return nil, -1, fmt.Errorf("%w (Query: %s)", err, jobLink)
-				}
-				return nil, -1, err
-			}
-		} else {
-			arrowIterator = newRowBasedArrowIterator(iter, alloc)
+	iter.PageInfo().MaxSize = inlineRowLimit
+	arrowIterator, err := readQueryResults(ctx, job, iter, opts.storage, alloc)
+	if err != nil {
+		if opts.linkFailedJob {
+			return nil, -1, fmt.Errorf("%w (Query: %s)", err, link)
 		}
-	} else {
-		arrowIterator, err = newEmptyArrowIterator(iter.Schema)
-		if err != nil {
-			return nil, -1, err
-		}
+		return nil, -1, err
 	}
 	totalRows := int64(iter.TotalRows)
 
 	// Store job ID in query for adding to metadata
 	query.JobID = job.ID()
 	return arrowIterator, totalRows, nil
+}
+
+// jobLink builds a console link to job.
+// The project id, location, and job id are all URL-safe:
+// Project id and job id can only contain URL safe characters: https://cloud.google.com/bigquery/docs/reference/rest/v2/JobReference
+// Locations are also URL-safe, listed here: https://cloud.google.com/bigquery/docs/locations
+func jobLink(job *bigquery.Job) string {
+	return fmt.Sprintf("https://console.cloud.google.com/bigquery?project=%s&j=bq:%s:%s&page=queryresults", job.ProjectID(), job.Location(), job.ID())
+}
+
+// inlineRowLimit is the largest result read inline. Smaller results skip the
+// Storage Read API, whose session setup costs more than reading them.
+const inlineRowLimit = 10000
+
+// readQueryResults reads results inline from iter, which must not use the
+// Storage Read API. Larger results go to storage.
+func readQueryResults(ctx context.Context, job *bigquery.Job, iter *bigquery.RowIterator, storage *storageReader, alloc memory.Allocator) (bigquery.ArrowIterator, error) {
+	if storage != nil && iter.TotalRows > inlineRowLimit {
+		return storage.read(ctx, job)
+	}
+
+	rows, err := newRowArrowIterator(iter, alloc)
+	if err != nil {
+		return nil, err
+	}
+	if rows.empty() {
+		// Keep the schema zero-row results have always had.
+		return newEmptyArrowIterator(iter.Schema)
+	}
+	return rows, nil
 }
 
 func ipcReaderFromArrowIterator(arrowIterator bigquery.ArrowIterator, alloc memory.Allocator) (*ipc.Reader, error) {
@@ -190,8 +208,8 @@ func getQueryParameter(values arrow.RecordBatch, row int, parameterMode string) 
 	return parameters, nil
 }
 
-func runPlainQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, alloc memory.Allocator, resultRecordBufferSize int, linkFailedJob bool) (bigqueryRdr *reader, totalRows int64, err error) {
-	arrowIterator, totalRows, err := runQuery(ctx, client, query, false, linkFailedJob, alloc)
+func runPlainQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, alloc memory.Allocator, resultRecordBufferSize int, opts queryOptions) (bigqueryRdr *reader, totalRows int64, err error) {
+	arrowIterator, totalRows, err := runQuery(ctx, client, query, false, opts, alloc)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -237,7 +255,7 @@ func runPlainQuery(ctx context.Context, client *bigquery.Client, query *bigquery
 	return bigqueryRdr, totalRows, nil
 }
 
-func queryRecordWithSchemaCallback(ctx context.Context, group *errgroup.Group, client *bigquery.Client, query *bigquery.Query, rec arrow.RecordBatch, ch chan arrow.RecordBatch, parameterMode string, alloc memory.Allocator, rdrSchema func(schema *arrow.Schema), linkFailedJob bool) (int64, error) {
+func queryRecordWithSchemaCallback(ctx context.Context, group *errgroup.Group, client *bigquery.Client, query *bigquery.Query, rec arrow.RecordBatch, ch chan arrow.RecordBatch, parameterMode string, alloc memory.Allocator, rdrSchema func(schema *arrow.Schema), opts queryOptions) (int64, error) {
 	totalRows := int64(-1)
 	for i := 0; i < int(rec.NumRows()); i++ {
 		parameters, err := getQueryParameter(rec, i, parameterMode)
@@ -248,7 +266,7 @@ func queryRecordWithSchemaCallback(ctx context.Context, group *errgroup.Group, c
 			query.Parameters = parameters
 		}
 
-		arrowIterator, rows, err := runQuery(ctx, client, query, false, linkFailedJob, alloc)
+		arrowIterator, rows, err := runQuery(ctx, client, query, false, opts, alloc)
 		if err != nil {
 			return -1, err
 		}
@@ -274,9 +292,9 @@ func queryRecordWithSchemaCallback(ctx context.Context, group *errgroup.Group, c
 
 // kicks off a goroutine for each endpoint and returns a reader which
 // gathers all of the records as they come in.
-func newRecordReader(ctx context.Context, client *bigquery.Client, query *bigquery.Query, boundParameters array.RecordReader, parameterMode string, alloc memory.Allocator, resultRecordBufferSize, prefetchConcurrency int, linkFailedJob bool) (bigqueryRdr *reader, totalRows int64, err error) {
+func newRecordReader(ctx context.Context, client *bigquery.Client, query *bigquery.Query, boundParameters array.RecordReader, parameterMode string, alloc memory.Allocator, resultRecordBufferSize, prefetchConcurrency int, opts queryOptions) (bigqueryRdr *reader, totalRows int64, err error) {
 	if boundParameters == nil {
-		return runPlainQuery(ctx, client, query, alloc, resultRecordBufferSize, linkFailedJob)
+		return runPlainQuery(ctx, client, query, alloc, resultRecordBufferSize, opts)
 	}
 	defer boundParameters.Release()
 
@@ -314,7 +332,7 @@ func newRecordReader(ctx context.Context, client *bigquery.Client, query *bigque
 		// we don't need to call rec.Retain() here and call call rec.Release() in queryRecordWithSchemaCallback
 		batchRows, err := queryRecordWithSchemaCallback(ctx, group, client, query, rec, ch, parameterMode, alloc, func(schema *arrow.Schema) {
 			bigqueryRdr.schema = schema
-		}, linkFailedJob)
+		}, opts)
 		if err != nil {
 			return nil, -1, err
 		}
@@ -430,178 +448,6 @@ func (e emptyArrowIterator) SerializedArrowSchema() []byte {
 		return nil
 	}
 	return buf.Bytes()
-}
-
-// RowBasedArrowIterator wraps a bigquery.RowIterator and implements the ArrowIterator interface
-// This is used when the Storage Read API cannot be used (e.g. to read data for pseudo-columns like _PARTITIONTIME)
-type RowBasedArrowIterator struct {
-	iter   *bigquery.RowIterator
-	schema bigquery.Schema
-	alloc  memory.Allocator
-	done   bool
-}
-
-func newRowBasedArrowIterator(iter *bigquery.RowIterator, alloc memory.Allocator) bigquery.ArrowIterator {
-	return &RowBasedArrowIterator{
-		iter:   iter,
-		schema: iter.Schema,
-		alloc:  alloc,
-		done:   false,
-	}
-}
-
-func (l *RowBasedArrowIterator) Next() (*bigquery.ArrowRecordBatch, error) {
-	if l.done {
-		return nil, iterator.Done
-	}
-
-	const batchSize = 1000
-	rows := make([][]bigquery.Value, 0, batchSize)
-
-	for i := 0; i < batchSize; i++ {
-		var row []bigquery.Value
-		err := l.iter.Next(&row)
-		if err == iterator.Done {
-			l.done = true
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, row)
-	}
-
-	if len(rows) == 0 {
-		return nil, iterator.Done
-	}
-
-	batch, err := rowsToArrowRecordBatch(l.schema, rows, l.alloc)
-	if err != nil {
-		return nil, err
-	}
-	defer batch.Release()
-
-	var buf bytes.Buffer
-	writer := ipc.NewWriter(&buf, ipc.WithSchema(batch.Schema()), ipc.WithAllocator(l.alloc))
-	if err := writer.Write(batch); err != nil {
-		return nil, err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, err
-	}
-
-	return &bigquery.ArrowRecordBatch{
-		Data: buf.Bytes(),
-	}, nil
-}
-
-func (l *RowBasedArrowIterator) Schema() bigquery.Schema {
-	return l.schema
-}
-
-// SerializedArrowSchema returns nil if the schema can't be built. The IPC
-// reader then fails with an error.
-func (l *RowBasedArrowIterator) SerializedArrowSchema() []byte {
-	arrowSchema, err := buildArrowSchema(l.schema)
-	if err != nil {
-		return nil
-	}
-
-	var buf bytes.Buffer
-	_ = ipc.NewWriter(&buf, ipc.WithSchema(arrowSchema))
-
-	return buf.Bytes()
-}
-
-func rowsToArrowRecordBatch(schema bigquery.Schema, rows [][]bigquery.Value, alloc memory.Allocator) (arrow.Record, error) {
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("no rows to convert")
-	}
-
-	// Build a schema
-	fields := make([]arrow.Field, len(schema))
-	for i, field := range schema {
-		f, err := buildField(field, 0)
-		if err != nil {
-			return nil, err
-		}
-		fields[i] = f
-	}
-	arrowSchema := arrow.NewSchema(fields, nil)
-
-	// Build arrays for columns
-	builders := make([]array.Builder, len(schema))
-	for i, field := range fields {
-		builders[i] = array.NewBuilder(alloc, field.Type)
-	}
-	defer func() {
-		for _, b := range builders {
-			b.Release()
-		}
-	}()
-
-	// Populate data
-	for _, row := range rows {
-		for colIdx, val := range row {
-			if val == nil {
-				builders[colIdx].AppendNull()
-				continue
-			}
-
-			switch builder := builders[colIdx].(type) {
-			case *array.Date32Builder:
-				// BigQuery returns civil.Date for DATE columns
-				if d, ok := val.(civil.Date); ok {
-					t := time.Date(d.Year, time.Month(d.Month), d.Day, 0, 0, 0, 0, time.UTC)
-					builder.Append(arrow.Date32FromTime(t))
-				} else if t, ok := val.(time.Time); ok {
-					builder.Append(arrow.Date32FromTime(t))
-				} else {
-					builder.AppendNull()
-				}
-			case *array.TimestampBuilder:
-				if ts, ok := val.(time.Time); ok {
-					builder.Append(arrow.Timestamp(ts.UnixMicro()))
-				} else {
-					builder.AppendNull()
-				}
-			case *array.Int8Builder:
-				if v, ok := val.(int8); ok {
-					builder.Append(v)
-				} else {
-					builder.AppendNull()
-				}
-			case *array.Int16Builder:
-				if v, ok := val.(int16); ok {
-					builder.Append(v)
-				} else {
-					builder.AppendNull()
-				}
-			case *array.Int32Builder:
-				if v, ok := val.(int32); ok {
-					builder.Append(v)
-				} else {
-					builder.AppendNull()
-				}
-			case *array.Int64Builder:
-				if v, ok := val.(int64); ok {
-					builder.Append(v)
-				} else {
-					builder.AppendNull()
-				}
-			// TODO: Add support for other types as needed
-			default:
-				return nil, fmt.Errorf("USE_STORAGE_API_DISABLED_CLIENT is enabled, unsupported type conversion for column type %s of value %v", builder.Type().String(), val)
-			}
-		}
-	}
-
-	arrays := make([]arrow.Array, len(builders))
-	for i, b := range builders {
-		arrays[i] = b.NewArray()
-	}
-
-	return array.NewRecordBatch(arrowSchema, arrays, int64(len(rows))), nil
 }
 
 var _ array.RecordReader = (*reader)(nil)

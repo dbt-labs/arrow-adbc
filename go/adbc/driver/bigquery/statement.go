@@ -48,10 +48,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
-const (
-	ContextKeyUseStorageApiDisabledClient = "USE_STORAGE_API_DISABLED_CLIENT"
-)
-
 // todos for bigqueryConfig
 // - TableDefinitions
 // - Parameters
@@ -599,8 +595,7 @@ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int6
 		return nil, -1, err
 	}
 
-	ctx = context.WithValue(ctx, ContextKeyUseStorageApiDisabledClient, st.useStorageApiDisabledClient)
-	return newRecordReader(ctx, st.queryClient(), st.query(), rdr, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st.linkFailedJob)
+	return newRecordReader(ctx, st.queryClient(), st.query(), rdr, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st.queryOptions())
 }
 
 // ExecuteUpdate executes a statement that does not generate a result
@@ -612,7 +607,7 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 	}
 
 	if boundParameters == nil {
-		_, totalRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
+		_, totalRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.queryOptions(), st.alloc)
 		if err != nil {
 			return -1, err
 		}
@@ -630,7 +625,7 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 					st.queryConfig.Parameters = parameters
 				}
 
-				_, currentRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
+				_, currentRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.queryOptions(), st.alloc)
 				if err != nil {
 					return -1, err
 				}
@@ -688,8 +683,18 @@ func (st *statement) query() *bigquery.Query {
 	return query
 }
 
+func (st *statement) queryOptions() queryOptions {
+	opts := queryOptions{linkFailedJob: st.linkFailedJob}
+	if !st.useStorageApiDisabledClient {
+		opts.storage = &storageReader{client: st.cnxn.client}
+	}
+	return opts
+}
+
+// queryClient reads results inline. queryOptions reads larger results with
+// the Storage Read API.
 func (st *statement) queryClient() *bigquery.Client {
-	if st.useStorageApiDisabledClient && st.cnxn.clientStorageApiDisabled != nil {
+	if st.cnxn.clientStorageApiDisabled != nil {
 		return st.cnxn.clientStorageApiDisabled
 	}
 	return st.cnxn.client
