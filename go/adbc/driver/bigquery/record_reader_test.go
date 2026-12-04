@@ -412,3 +412,44 @@ func TestValidateJobCreationMode(t *testing.T) {
 		t.Errorf("want InvalidArgument, got %v", err)
 	}
 }
+
+// A query whose context ends while it runs is cancelled.
+func TestRunQueryCancelsJobWhenContextEnds(t *testing.T) {
+	cancelled := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cancel"):
+			cancelled <- r.URL.Path
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost:
+			var job map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&job)
+			job["status"] = map[string]string{"state": "RUNNING"}
+			_ = json.NewEncoder(w).Encode(job)
+		default:
+			_, _ = w.Write([]byte(`{"status":{"state":"RUNNING"}}`))
+		}
+	}))
+	defer srv.Close()
+	client, err := bigquery.NewClient(context.Background(), "p", option.WithEndpoint(srv.URL+"/bigquery/v2/"), option.WithHTTPClient(srv.Client()), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	query := client.Query("SELECT 1")
+	if _, _, err := runQuery(ctx, client, query, false, queryOptions{}, memory.DefaultAllocator); err == nil {
+		t.Fatal("want an error")
+	}
+	select {
+	case path := <-cancelled:
+		if !strings.Contains(path, query.JobID) {
+			t.Fatalf("cancelled %s, want job %s", path, query.JobID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("job was not cancelled")
+	}
+}

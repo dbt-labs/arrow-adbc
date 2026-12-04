@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"cloud.google.com/go/bigquery"
 
@@ -90,6 +91,17 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 		job, err = client.JobFromIDLocation(ctx, query.JobID, query.Location)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			// The insert may have created the job before the context ended.
+			jobID, location := query.JobID, query.Location
+			cancelInBackground(ctx, func(ctx context.Context) error {
+				job, err := client.JobFromIDLocation(ctx, jobID, location)
+				if err != nil {
+					return err
+				}
+				return job.Cancel(ctx)
+			})
+		}
 		return nil, -1, err
 	}
 	if executeUpdate {
@@ -101,6 +113,9 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 	// The client decides whether to retry
 	status, err := waitForQueryJob(ctx, job)
 	if err != nil {
+		if ctx.Err() != nil {
+			cancelInBackground(ctx, job.Cancel)
+		}
 		return nil, -1, err
 	}
 	var jobErr *bigquery.Error
@@ -228,6 +243,16 @@ func jobErrorWithReason(reason, message string) adbc.Error {
 // Locations are also URL-safe, listed here: https://cloud.google.com/bigquery/docs/locations
 func jobLink(job *bigquery.Job) string {
 	return fmt.Sprintf("https://console.cloud.google.com/bigquery?project=%s&j=bq:%s:%s&page=queryresults", job.ProjectID(), job.Location(), job.ID())
+}
+
+// cancelInBackground cancels a job the caller stopped waiting for, so it
+// doesn't keep running and billing. It is best effort.
+func cancelInBackground(ctx context.Context, cancel func(context.Context) error) {
+	go func() {
+		ctx, done := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer done()
+		_ = cancel(ctx)
+	}()
 }
 
 // inlineRowLimit is the largest result read inline. Smaller results skip the
