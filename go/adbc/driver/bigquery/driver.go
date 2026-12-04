@@ -95,9 +95,12 @@ const (
 	OptionIntQueryResultBufferSize    = "adbc.bigquery.sql.query.result_buffer_size"
 	OptionIntQueryPrefetchConcurrency = "adbc.bigquery.sql.query.prefetch_concurrency"
 
-	// OptionBoolUseStorageApiDisabledClient instructs the driver to use the legacy RowIterator API
-	// instead of the Storage Read API. This is required for queries that reference
-	// pseudo-columns like _PARTITIONDATE and _PARTITIONTIME.
+	// OptionBoolUseStorageApiDisabledClient makes the driver read every result
+	// page with the REST API and never use the Storage Read API.
+	//
+	// Deprecated: results up to 10,000 rows are always read with the REST API,
+	// which also returns pseudo-columns like _PARTITIONDATE. Use this only to
+	// keep larger results off the Storage Read API.
 	OptionBoolUseStorageApiDisabledClient = "adbc.bigquery.sql.query.use_storage_api_disabled_client"
 
 	defaultQueryResultBufferSize    = 200
