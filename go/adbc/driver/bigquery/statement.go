@@ -48,10 +48,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
-const (
-	ContextKeyUseStorageApiDisabledClient = "USE_STORAGE_API_DISABLED_CLIENT"
-)
-
 // todos for bigqueryConfig
 // - TableDefinitions
 // - Parameters
@@ -74,6 +70,7 @@ type statement struct {
 	resultRecordBufferSize      int
 	prefetchConcurrency         int
 	useStorageApiDisabledClient bool
+	jobCreationMode             string
 
 	// Ingest related fields
 	ingestPath          string
@@ -227,6 +224,8 @@ func (st *statement) GetOption(key string) (string, error) {
 		return strconv.FormatBool(st.linkFailedJob), nil
 	case OptionBoolUseStorageApiDisabledClient:
 		return strconv.FormatBool(st.useStorageApiDisabledClient), nil
+	case OptionStringQueryJobCreationMode:
+		return jobCreationModeOrDefault(st.jobCreationMode), nil
 	case OptionStringIngestFileDelimiter:
 		return st.ingestFileDelimiter, nil
 	case OptionStringIngestPath:
@@ -496,6 +495,11 @@ func (st *statement) SetOption(key string, v string) error {
 			return err
 		}
 		return nil
+	case OptionStringQueryJobCreationMode:
+		if err := validateJobCreationMode(v); err != nil {
+			return err
+		}
+		st.jobCreationMode = v
 	default:
 		return adbc.Error{
 			Code: adbc.StatusInvalidArgument,
@@ -599,8 +603,7 @@ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int6
 		return nil, -1, err
 	}
 
-	ctx = context.WithValue(ctx, ContextKeyUseStorageApiDisabledClient, st.useStorageApiDisabledClient)
-	return newRecordReader(ctx, st.queryClient(), st.query(), rdr, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st.linkFailedJob)
+	return newRecordReader(ctx, st.queryClient(), st.query(), rdr, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st.queryOptions())
 }
 
 // ExecuteUpdate executes a statement that does not generate a result
@@ -612,7 +615,7 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 	}
 
 	if boundParameters == nil {
-		_, totalRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
+		_, totalRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.queryOptions(), st.alloc)
 		if err != nil {
 			return -1, err
 		}
@@ -630,7 +633,7 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 					st.queryConfig.Parameters = parameters
 				}
 
-				_, currentRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
+				_, currentRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.queryOptions(), st.alloc)
 				if err != nil {
 					return -1, err
 				}
@@ -681,11 +684,28 @@ func (st *statement) SetSubstraitPlan(plan []byte) error {
 func (st *statement) query() *bigquery.Query {
 	query := st.queryClient().Query("")
 	query.QueryConfig = st.queryConfig
+	// BigQuery rejects a default dataset that has a project but no dataset.
+	if query.DefaultDatasetID == "" {
+		query.DefaultProjectID = ""
+	}
 	return query
 }
 
+func (st *statement) queryOptions() queryOptions {
+	opts := queryOptions{jobCreationMode: st.jobCreationMode, linkFailedJob: st.linkFailedJob}
+	if !st.useStorageApiDisabledClient {
+		opts.storage = &storageReader{client: st.cnxn.client, readClient: st.cnxn.storageReadClient}
+	}
+	return opts
+}
+
+// queryClient reads results inline. queryOptions reads larger results with
+// the Storage Read API.
 func (st *statement) queryClient() *bigquery.Client {
-	if st.useStorageApiDisabledClient && st.cnxn.clientStorageApiDisabled != nil {
+	if st.jobCreationMode == OptionValueJobCreationModeOptional && st.cnxn.clientJobOptional != nil {
+		return st.cnxn.clientJobOptional
+	}
+	if st.cnxn.clientStorageApiDisabled != nil {
 		return st.cnxn.clientStorageApiDisabled
 	}
 	return st.cnxn.client
@@ -1349,10 +1369,10 @@ func (st *statement) initIngest(ctx context.Context) error {
 	// 2.  Sanity-check destination identifiers
 	//---------------------------------------------------------------------------
 	if st.queryConfig.Dst == nil {
-		log.Fatal("queryConfig.Dst is nil — project_id, dataset_id, table_id likely not set")
+		return adbc.Error{Code: adbc.StatusInvalidState, Msg: "ingest destination is not set: project_id, dataset_id and table_id are required"}
 	}
 	if st.queryConfig.Dst.ProjectID == "" {
-		log.Fatal("ProjectID is empty on queryConfig.Dst")
+		return adbc.Error{Code: adbc.StatusInvalidState, Msg: "ingest destination has no project_id"}
 	}
 	//---------------------------------------------------------------------------
 	// 3.  Configure and run the load job with explicit schema

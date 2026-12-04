@@ -29,13 +29,16 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	aiplatform "cloud.google.com/go/aiplatform/apiv1"
 	"cloud.google.com/go/aiplatform/apiv1/aiplatformpb"
 	"cloud.google.com/go/bigquery"
+	bqstorage "cloud.google.com/go/bigquery/storage/apiv1"
 	dataproc "cloud.google.com/go/dataproc/v2/apiv1"
 	"cloud.google.com/go/storage"
 	"github.com/apache/arrow-adbc/go/adbc"
@@ -90,11 +93,17 @@ type connectionImpl struct {
 
 	resultRecordBufferSize int
 	prefetchConcurrency    int
+	jobCreationMode        string
 
 	getObjectsSkipTableMetadata bool
 
 	client                   *bigquery.Client
 	clientStorageApiDisabled *bigquery.Client // Client without Storage API for queries that use pseudo-columns like _PARTITIONDATE and _PARTITIONTIME
+	// clientJobOptional lets BigQuery run short queries without a job.
+	clientJobOptional *bigquery.Client
+	authOpts          []option.ClientOption
+	readClientMu      sync.Mutex
+	readClient        *bqstorage.BigQueryReadClient
 	// tablesService is a REST client used to call tables.list directly:
 	// bigquery.Client's table iterator does not return the table type, which
 	// GetObjects needs (see listTablesWithoutMetadata). Initialized lazily on
@@ -540,7 +549,36 @@ func (c *connectionImpl) Rollback(_ context.Context) error {
 
 // Close closes this connection and releases any associated resources.
 func (c *connectionImpl) Close() error {
-	return c.client.Close()
+	var errs []error
+	for _, client := range []*bigquery.Client{c.client, c.clientStorageApiDisabled, c.clientJobOptional} {
+		if client != nil {
+			errs = append(errs, client.Close())
+		}
+	}
+	c.readClientMu.Lock()
+	defer c.readClientMu.Unlock()
+	if c.readClient != nil {
+		errs = append(errs, c.readClient.Close())
+		c.readClient = nil
+	}
+	return errors.Join(errs...)
+}
+
+// storageReadClient returns the connection's Storage Read API client,
+// creating it on first use so small results never pay for it.
+func (c *connectionImpl) storageReadClient(ctx context.Context) (readRowsClient, error) {
+	c.readClientMu.Lock()
+	defer c.readClientMu.Unlock()
+	if c.readClient == nil {
+		opts := append([]option.ClientOption{option.WithGRPCConnectionPool(min(runtime.GOMAXPROCS(0), 4))}, c.authOpts...)
+		// The client outlives the query that creates it.
+		rc, err := bqstorage.NewBigQueryReadClient(context.WithoutCancel(ctx), opts...)
+		if err != nil {
+			return nil, err
+		}
+		c.readClient = rc
+	}
+	return c.readClient, nil
 }
 
 // Metadata methods
@@ -660,6 +698,7 @@ func (c *connectionImpl) NewStatement() (adbc.Statement, error) {
 		parameterMode:          OptionValueQueryParameterModePositional,
 		resultRecordBufferSize: c.resultRecordBufferSize,
 		prefetchConcurrency:    c.prefetchConcurrency,
+		jobCreationMode:        c.jobCreationMode,
 		queryConfig: bigquery.QueryConfig{
 			DefaultProjectID: c.catalog,
 			DefaultDatasetID: c.dbSchema,
@@ -697,6 +736,8 @@ func (c *connectionImpl) GetOption(key string) (string, error) {
 		return c.dbSchema, nil
 	case OptionStringTableID:
 		return c.tableID, nil
+	case OptionStringQueryJobCreationMode:
+		return jobCreationModeOrDefault(c.jobCreationMode), nil
 	case OptionStringImpersonateLifetime:
 		if c.impersonateLifetime == 0 {
 			// If no lifetime is set but impersonation is enabled, return the default
@@ -746,6 +787,11 @@ func (c *connectionImpl) SetOption(key string, value string) error {
 		c.dbSchema = value
 	case OptionStringTableID:
 		c.tableID = value
+	case OptionStringQueryJobCreationMode:
+		if err := validateJobCreationMode(value); err != nil {
+			return err
+		}
+		c.jobCreationMode = value
 	case OptionStringImpersonateTargetPrincipal:
 		c.impersonateTargetPrincipal = value
 	case OptionStringImpersonateDelegates:
@@ -996,6 +1042,16 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	}
 	c.clientStorageApiDisabled = client
 
+	jobOptional, err := bigquery.NewClient(ctx, c.catalog, append(restOptions, bigquery.WithDefaultJobCreationMode(bigquery.JobCreationModeOptional))...)
+	if err != nil {
+		return err
+	}
+	if c.location != "" {
+		jobOptional.Location = c.location
+	}
+	c.clientJobOptional = jobOptional
+	c.authOpts = authOptions
+
 	return nil
 }
 
@@ -1066,14 +1122,14 @@ func (c *connectionImpl) addExecutionIdentitiyDetails(ctx context.Context, job *
 	case OptionValueAuthTypeJSONCredentialFile:
 		data, err := os.ReadFile(c.credentials)
 		if err != nil {
-			panic(fmt.Errorf("failed to read JSON file: %v", err))
+			return nil, fmt.Errorf("failed to read JSON file: %w", err)
 		}
 
 		var sa struct {
 			ClientEmail string `json:"client_email"`
 		}
 		if err := json.Unmarshal(data, &sa); err != nil {
-			panic(fmt.Errorf("failed to parse JSON: %v", err))
+			return nil, fmt.Errorf("failed to parse JSON: %w", err)
 		}
 		job.ExecutionIdentity = &aiplatformpb.NotebookExecutionJob_ServiceAccount{
 			ServiceAccount: sa.ClientEmail,
@@ -1085,7 +1141,7 @@ func (c *connectionImpl) addExecutionIdentitiyDetails(ctx context.Context, job *
 			ClientEmail string `json:"client_email"`
 		}
 		if err := json.Unmarshal(data, &sa); err != nil {
-			panic(fmt.Errorf("failed to parse JSON string: %v", err))
+			return nil, fmt.Errorf("failed to parse JSON string: %w", err)
 		}
 
 		job.ExecutionIdentity = &aiplatformpb.NotebookExecutionJob_ServiceAccount{
@@ -1106,7 +1162,7 @@ func (c *connectionImpl) addExecutionIdentitiyDetails(ctx context.Context, job *
 			}
 			ts, _, err := transport.NewHTTPClient(ctx, append(authOptions, option.WithScopes("https://www.googleapis.com/auth/userinfo.email"))...)
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			tokenSource := oauth2.StaticTokenSource(&oauth2.Token{}) // placeholder
 			if t, ok := ts.Transport.(*oauth2.Transport); ok {
@@ -1114,34 +1170,34 @@ func (c *connectionImpl) addExecutionIdentitiyDetails(ctx context.Context, job *
 			}
 			token, err := tokenSource.Token()
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			url := "https://www.googleapis.com/oauth2/v2/userinfo"
 			req, err := http.NewRequest("GET", url, nil)
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			req.Header.Add("Authorization", "Bearer "+token.AccessToken)
 			client := &http.Client{}
 			resp, err := client.Do(req)
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			defer resp.Body.Close()
 			body, err := io.ReadAll(resp.Body)
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			if resp.StatusCode != http.StatusOK {
-				panic(fmt.Errorf("failed to retrieve user info. Status: %d, Body: %s", resp.StatusCode, string(body)))
+				return nil, fmt.Errorf("failed to retrieve user info. Status: %d, Body: %s", resp.StatusCode, string(body))
 			}
 			var data map[string]interface{}
 			if err := json.Unmarshal(body, &data); err != nil {
-				panic(err)
+				return nil, err
 			}
 			email, ok := data["email"].(string)
 			if !ok || email == "" {
-				panic(errors.New("authorization request to get user failed to return an email"))
+				return nil, errors.New("authorization request to get user failed to return an email")
 			}
 			if strings.HasSuffix(email, "iam.gserviceaccount.com") {
 				job.ExecutionIdentity = &aiplatformpb.NotebookExecutionJob_ServiceAccount{

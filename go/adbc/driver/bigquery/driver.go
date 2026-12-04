@@ -95,10 +95,33 @@ const (
 	OptionIntQueryResultBufferSize    = "adbc.bigquery.sql.query.result_buffer_size"
 	OptionIntQueryPrefetchConcurrency = "adbc.bigquery.sql.query.prefetch_concurrency"
 
-	// OptionBoolUseStorageApiDisabledClient instructs the driver to use the legacy RowIterator API
-	// instead of the Storage Read API. This is required for queries that reference
-	// pseudo-columns like _PARTITIONDATE and _PARTITIONTIME.
+	// OptionBoolUseStorageApiDisabledClient makes the driver read every result
+	// page with the REST API and never use the Storage Read API.
+	//
+	// Deprecated: results up to 10,000 rows are always read with the REST API,
+	// which also returns pseudo-columns like _PARTITIONDATE. Use this only to
+	// keep larger results off the Storage Read API.
 	OptionBoolUseStorageApiDisabledClient = "adbc.bigquery.sql.query.use_storage_api_disabled_client"
+
+	// OptionStringQueryJobCreationMode selects how a query that returns rows is
+	// started. It can be set on the database, connection or statement.
+	//
+	//   - OptionValueJobCreationModeRequired (default): insert a job with
+	//     jobs.insert, wait for it, then read its results.
+	//   - OptionValueJobCreationModeQuery: run the query with jobs.query, which
+	//     creates the job, waits for it and returns the first results page in
+	//     one call. BIGQUERY:query_id is the job ID.
+	//   - OptionValueJobCreationModeOptional: like query, but BigQuery may skip
+	//     creating a job for short queries. BIGQUERY:query_id is then the
+	//     query ID, which jobs APIs and the console don't accept.
+	//
+	// Dry runs, and configs that jobs.query doesn't support (destination
+	// table, dispositions, batch priority, legacy SQL, job timeout, and
+	// similar), always use jobs.insert. So does ExecuteUpdate.
+	OptionStringQueryJobCreationMode   = "adbc.bigquery.sql.query.job_creation_mode"
+	OptionValueJobCreationModeRequired = "required"
+	OptionValueJobCreationModeQuery    = "query"
+	OptionValueJobCreationModeOptional = "optional"
 
 	defaultQueryResultBufferSize    = 200
 	defaultQueryPrefetchConcurrency = 10
