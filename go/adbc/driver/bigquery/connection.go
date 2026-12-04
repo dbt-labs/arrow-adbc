@@ -29,13 +29,16 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	aiplatform "cloud.google.com/go/aiplatform/apiv1"
 	"cloud.google.com/go/aiplatform/apiv1/aiplatformpb"
 	"cloud.google.com/go/bigquery"
+	bqstorage "cloud.google.com/go/bigquery/storage/apiv1"
 	dataproc "cloud.google.com/go/dataproc/v2/apiv1"
 	"cloud.google.com/go/storage"
 	"github.com/apache/arrow-adbc/go/adbc"
@@ -95,6 +98,9 @@ type connectionImpl struct {
 
 	client                   *bigquery.Client
 	clientStorageApiDisabled *bigquery.Client // Client without Storage API for queries that use pseudo-columns like _PARTITIONDATE and _PARTITIONTIME
+	authOpts                 []option.ClientOption
+	readClientMu             sync.Mutex
+	readClient               *bqstorage.BigQueryReadClient
 	// tablesService is a REST client used to call tables.list directly:
 	// bigquery.Client's table iterator does not return the table type, which
 	// GetObjects needs (see listTablesWithoutMetadata). Initialized lazily on
@@ -540,7 +546,36 @@ func (c *connectionImpl) Rollback(_ context.Context) error {
 
 // Close closes this connection and releases any associated resources.
 func (c *connectionImpl) Close() error {
-	return c.client.Close()
+	var errs []error
+	for _, client := range []*bigquery.Client{c.client, c.clientStorageApiDisabled} {
+		if client != nil {
+			errs = append(errs, client.Close())
+		}
+	}
+	c.readClientMu.Lock()
+	defer c.readClientMu.Unlock()
+	if c.readClient != nil {
+		errs = append(errs, c.readClient.Close())
+		c.readClient = nil
+	}
+	return errors.Join(errs...)
+}
+
+// storageReadClient returns the connection's Storage Read API client,
+// creating it on first use so small results never pay for it.
+func (c *connectionImpl) storageReadClient(ctx context.Context) (readRowsClient, error) {
+	c.readClientMu.Lock()
+	defer c.readClientMu.Unlock()
+	if c.readClient == nil {
+		opts := append([]option.ClientOption{option.WithGRPCConnectionPool(min(runtime.GOMAXPROCS(0), 4))}, c.authOpts...)
+		// The client outlives the query that creates it.
+		rc, err := bqstorage.NewBigQueryReadClient(context.WithoutCancel(ctx), opts...)
+		if err != nil {
+			return nil, err
+		}
+		c.readClient = rc
+	}
+	return c.readClient, nil
 }
 
 // Metadata methods
@@ -995,6 +1030,8 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		client.Location = c.location
 	}
 	c.clientStorageApiDisabled = client
+
+	c.authOpts = authOptions
 
 	return nil
 }

@@ -686,7 +686,7 @@ func (st *statement) query() *bigquery.Query {
 func (st *statement) queryOptions() queryOptions {
 	opts := queryOptions{linkFailedJob: st.linkFailedJob}
 	if !st.useStorageApiDisabledClient {
-		opts.storage = &storageReader{client: st.cnxn.client}
+		opts.storage = &storageReader{client: st.cnxn.client, readClient: st.cnxn.storageReadClient}
 	}
 	return opts
 }

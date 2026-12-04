@@ -119,7 +119,7 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 	}
 
 	iter.PageInfo().MaxSize = inlineRowLimit
-	arrowIterator, err := readQueryResults(ctx, job, iter, opts.storage, alloc)
+	arrowIterator, err := readQueryResults(ctx, job, iter, opts.storage, query.Q, alloc)
 	if err != nil {
 		if opts.linkFailedJob {
 			return nil, -1, fmt.Errorf("%w (Query: %s)", err, link)
@@ -147,9 +147,9 @@ const inlineRowLimit = 10000
 
 // readQueryResults reads results inline from iter, which must not use the
 // Storage Read API. Larger results go to storage.
-func readQueryResults(ctx context.Context, job *bigquery.Job, iter *bigquery.RowIterator, storage *storageReader, alloc memory.Allocator) (bigquery.ArrowIterator, error) {
+func readQueryResults(ctx context.Context, job *bigquery.Job, iter *bigquery.RowIterator, storage *storageReader, sql string, alloc memory.Allocator) (bigquery.ArrowIterator, error) {
 	if storage != nil && iter.TotalRows > inlineRowLimit {
-		return storage.read(ctx, job)
+		return storage.read(ctx, job, sql, iter.Schema)
 	}
 
 	rows, err := newRowArrowIterator(iter, alloc)
@@ -209,17 +209,9 @@ func getQueryParameter(values arrow.RecordBatch, row int, parameterMode string) 
 }
 
 func runPlainQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, alloc memory.Allocator, resultRecordBufferSize int, opts queryOptions) (bigqueryRdr *reader, totalRows int64, err error) {
-	arrowIterator, totalRows, err := runQuery(ctx, client, query, false, opts, alloc)
-	if err != nil {
-		return nil, -1, err
-	}
-	rdr, err := ipcReaderFromArrowIterator(arrowIterator, alloc)
-	if err != nil {
-		return nil, -1, err
-	}
-
-	chs := make([]chan arrow.RecordBatch, 1)
+	// Release cancels ctx, which also stops Storage Read streams.
 	ctx, cancelFn := context.WithCancel(ctx)
+	chs := make([]chan arrow.RecordBatch, 1)
 	ch := make(chan arrow.RecordBatch, resultRecordBufferSize)
 	chs[0] = ch
 
@@ -229,6 +221,15 @@ func runPlainQuery(ctx context.Context, client *bigquery.Client, query *bigquery
 			cancelFn()
 		}
 	}()
+
+	arrowIterator, totalRows, err := runQuery(ctx, client, query, false, opts, alloc)
+	if err != nil {
+		return nil, -1, err
+	}
+	rdr, err := ipcReaderFromArrowIterator(arrowIterator, alloc)
+	if err != nil {
+		return nil, -1, err
+	}
 
 	schema := schemaWithQueryId(rdr.Schema(), query)
 
