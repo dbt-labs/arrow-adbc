@@ -681,6 +681,10 @@ func (st *statement) SetSubstraitPlan(plan []byte) error {
 func (st *statement) query() *bigquery.Query {
 	query := st.queryClient().Query("")
 	query.QueryConfig = st.queryConfig
+	// BigQuery rejects a default dataset that has a project but no dataset.
+	if query.DefaultDatasetID == "" {
+		query.DefaultProjectID = ""
+	}
 	return query
 }
 
