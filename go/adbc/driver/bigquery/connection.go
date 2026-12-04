@@ -1066,14 +1066,14 @@ func (c *connectionImpl) addExecutionIdentitiyDetails(ctx context.Context, job *
 	case OptionValueAuthTypeJSONCredentialFile:
 		data, err := os.ReadFile(c.credentials)
 		if err != nil {
-			panic(fmt.Errorf("failed to read JSON file: %v", err))
+			return nil, fmt.Errorf("failed to read JSON file: %w", err)
 		}
 
 		var sa struct {
 			ClientEmail string `json:"client_email"`
 		}
 		if err := json.Unmarshal(data, &sa); err != nil {
-			panic(fmt.Errorf("failed to parse JSON: %v", err))
+			return nil, fmt.Errorf("failed to parse JSON: %w", err)
 		}
 		job.ExecutionIdentity = &aiplatformpb.NotebookExecutionJob_ServiceAccount{
 			ServiceAccount: sa.ClientEmail,
@@ -1085,7 +1085,7 @@ func (c *connectionImpl) addExecutionIdentitiyDetails(ctx context.Context, job *
 			ClientEmail string `json:"client_email"`
 		}
 		if err := json.Unmarshal(data, &sa); err != nil {
-			panic(fmt.Errorf("failed to parse JSON string: %v", err))
+			return nil, fmt.Errorf("failed to parse JSON string: %w", err)
 		}
 
 		job.ExecutionIdentity = &aiplatformpb.NotebookExecutionJob_ServiceAccount{
@@ -1106,7 +1106,7 @@ func (c *connectionImpl) addExecutionIdentitiyDetails(ctx context.Context, job *
 			}
 			ts, _, err := transport.NewHTTPClient(ctx, append(authOptions, option.WithScopes("https://www.googleapis.com/auth/userinfo.email"))...)
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			tokenSource := oauth2.StaticTokenSource(&oauth2.Token{}) // placeholder
 			if t, ok := ts.Transport.(*oauth2.Transport); ok {
@@ -1114,34 +1114,34 @@ func (c *connectionImpl) addExecutionIdentitiyDetails(ctx context.Context, job *
 			}
 			token, err := tokenSource.Token()
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			url := "https://www.googleapis.com/oauth2/v2/userinfo"
 			req, err := http.NewRequest("GET", url, nil)
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			req.Header.Add("Authorization", "Bearer "+token.AccessToken)
 			client := &http.Client{}
 			resp, err := client.Do(req)
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			defer resp.Body.Close()
 			body, err := io.ReadAll(resp.Body)
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
 			if resp.StatusCode != http.StatusOK {
-				panic(fmt.Errorf("failed to retrieve user info. Status: %d, Body: %s", resp.StatusCode, string(body)))
+				return nil, fmt.Errorf("failed to retrieve user info. Status: %d, Body: %s", resp.StatusCode, string(body))
 			}
 			var data map[string]interface{}
 			if err := json.Unmarshal(body, &data); err != nil {
-				panic(err)
+				return nil, err
 			}
 			email, ok := data["email"].(string)
 			if !ok || email == "" {
-				panic(errors.New("authorization request to get user failed to return an email"))
+				return nil, errors.New("authorization request to get user failed to return an email")
 			}
 			if strings.HasSuffix(email, "iam.gserviceaccount.com") {
 				job.ExecutionIdentity = &aiplatformpb.NotebookExecutionJob_ServiceAccount{

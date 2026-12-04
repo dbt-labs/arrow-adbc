@@ -22,7 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"io"
 	"net/http"
 	"slices"
 	"sync/atomic"
@@ -133,7 +133,10 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 			arrowIterator = newRowBasedArrowIterator(iter, alloc)
 		}
 	} else {
-		arrowIterator = emptyArrowIterator{iter.Schema}
+		arrowIterator, err = newEmptyArrowIterator(iter.Schema)
+		if err != nil {
+			return nil, -1, err
+		}
 	}
 	totalRows := int64(iter.TotalRows)
 
@@ -143,8 +146,31 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 }
 
 func ipcReaderFromArrowIterator(arrowIterator bigquery.ArrowIterator, alloc memory.Allocator) (*ipc.Reader, error) {
-	arrowItReader := bigquery.NewArrowIteratorReader(arrowIterator)
-	return ipc.NewReader(arrowItReader, ipc.WithAllocator(alloc))
+	return ipc.NewReader(&arrowIteratorReader{it: arrowIterator}, ipc.WithAllocator(alloc))
+}
+
+// arrowIteratorReader matches bigquery.NewArrowIteratorReader, which panics
+// when the iterator returns an error.
+type arrowIteratorReader struct {
+	it  bigquery.ArrowIterator
+	buf *bytes.Buffer
+}
+
+func (r *arrowIteratorReader) Read(p []byte) (int, error) {
+	if r.buf == nil {
+		r.buf = bytes.NewBuffer(r.it.SerializedArrowSchema())
+	}
+	for r.buf.Len() == 0 {
+		batch, err := r.it.Next()
+		if errors.Is(err, iterator.Done) {
+			return 0, io.EOF
+		}
+		if err != nil {
+			return 0, err
+		}
+		r.buf.Write(batch.Data)
+	}
+	return r.buf.Read(p)
 }
 
 func getQueryParameter(values arrow.RecordBatch, row int, parameterMode string) ([]bigquery.QueryParameter, error) {
@@ -364,6 +390,25 @@ type emptyArrowIterator struct {
 	schema bigquery.Schema
 }
 
+func newEmptyArrowIterator(schema bigquery.Schema) (emptyArrowIterator, error) {
+	if _, err := buildArrowSchema(schema); err != nil {
+		return emptyArrowIterator{}, err
+	}
+	return emptyArrowIterator{schema}, nil
+}
+
+func buildArrowSchema(schema bigquery.Schema) (*arrow.Schema, error) {
+	fields := make([]arrow.Field, len(schema))
+	for i, field := range schema {
+		f, err := buildField(field, 0)
+		if err != nil {
+			return nil, fmt.Errorf("error building field %s: %w", field.Name, err)
+		}
+		fields[i] = f
+	}
+	return arrow.NewSchema(fields, nil), nil
+}
+
 func (e emptyArrowIterator) Next() (*bigquery.ArrowRecordBatch, error) {
 	return nil, iterator.Done
 }
@@ -372,27 +417,18 @@ func (e emptyArrowIterator) Schema() bigquery.Schema {
 	return e.schema
 }
 
+// SerializedArrowSchema returns nil if the schema can't be built. The IPC
+// reader then fails with an error. newEmptyArrowIterator reports the cause.
 func (e emptyArrowIterator) SerializedArrowSchema() []byte {
-
-	fields := make([]arrow.Field, len(e.schema))
-	for i, field := range e.schema {
-		f, err := buildField(field, 0)
-		if err != nil {
-			log.Fatalf("Error building field %s: %v", field.Name, err)
-		}
-		fields[i] = f
+	arrowSchema, err := buildArrowSchema(e.schema)
+	if err != nil {
+		return nil
 	}
-
-	arrowSchema := arrow.NewSchema(fields, nil)
-
 	var buf bytes.Buffer
 	writer := ipc.NewWriter(&buf, ipc.WithSchema(arrowSchema))
-
-	err := writer.Close()
-	if err != nil {
-		log.Fatalf("Error serializing an empty schema: %v", err)
+	if err := writer.Close(); err != nil {
+		return nil
 	}
-
 	return buf.Bytes()
 }
 
@@ -441,7 +477,6 @@ func (l *RowBasedArrowIterator) Next() (*bigquery.ArrowRecordBatch, error) {
 
 	batch, err := rowsToArrowRecordBatch(l.schema, rows, l.alloc)
 	if err != nil {
-		log.Fatalf("Error converting rows to arrow record batch: %v", err)
 		return nil, err
 	}
 	defer batch.Release()
@@ -464,17 +499,13 @@ func (l *RowBasedArrowIterator) Schema() bigquery.Schema {
 	return l.schema
 }
 
+// SerializedArrowSchema returns nil if the schema can't be built. The IPC
+// reader then fails with an error.
 func (l *RowBasedArrowIterator) SerializedArrowSchema() []byte {
-	fields := make([]arrow.Field, len(l.schema))
-	for i, field := range l.schema {
-		f, err := buildField(field, 0)
-		if err != nil {
-			log.Fatalf("Error building field %s: %v", field.Name, err)
-		}
-		fields[i] = f
+	arrowSchema, err := buildArrowSchema(l.schema)
+	if err != nil {
+		return nil
 	}
-
-	arrowSchema := arrow.NewSchema(fields, nil)
 
 	var buf bytes.Buffer
 	_ = ipc.NewWriter(&buf, ipc.WithSchema(arrowSchema))

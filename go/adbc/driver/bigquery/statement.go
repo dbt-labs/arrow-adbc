@@ -1353,10 +1353,10 @@ func (st *statement) initIngest(ctx context.Context) error {
 	// 2.  Sanity-check destination identifiers
 	//---------------------------------------------------------------------------
 	if st.queryConfig.Dst == nil {
-		log.Fatal("queryConfig.Dst is nil — project_id, dataset_id, table_id likely not set")
+		return adbc.Error{Code: adbc.StatusInvalidState, Msg: "ingest destination is not set: project_id, dataset_id and table_id are required"}
 	}
 	if st.queryConfig.Dst.ProjectID == "" {
-		log.Fatal("ProjectID is empty on queryConfig.Dst")
+		return adbc.Error{Code: adbc.StatusInvalidState, Msg: "ingest destination has no project_id"}
 	}
 	//---------------------------------------------------------------------------
 	// 3.  Configure and run the load job with explicit schema
