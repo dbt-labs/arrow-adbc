@@ -87,6 +87,9 @@ const (
 	OptionBoolQueryCreateSession       = "adbc.bigquery.sql.query.create_session"
 	OptionIntQueryJobTimeout           = "adbc.bigquery.sql.query.job_timeout"
 	OptionIntQueryJobCreationTimeout   = "adbc.bigquery.sql.query.job_creation_timeout"
+	// OptionStringQueryJobID sets the job ID. Executing again with the same ID
+	// returns the existing job instead of running the query twice.
+	OptionStringQueryJobID = "adbc.bigquery.sql.query.job_id"
 	// OptionStringQueryReservation specifies the BigQuery reservation to use for query
 	// execution. The value must be a full reservation resource path of the form
 	// "projects/<project>/locations/<location>/reservations/<reservation>".
@@ -341,3 +344,7 @@ func tableToString(value *bigquery.Table) string {
 // reports as done and failed, so a client can tell it is safe to submit a new
 // job.
 const ErrorDetailJobErrorReason = "adbc.bigquery.job.error_reason"
+
+// ErrorDetailJobCreationTimeoutJobID is the ID of a query job whose creation
+// timed out. The job may exist, so a client retries with OptionStringQueryJobID.
+const ErrorDetailJobCreationTimeoutJobID = "adbc.bigquery.job.creation_timeout_job_id"

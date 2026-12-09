@@ -25,13 +25,20 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/bigquery"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/api/option"
 )
 
@@ -98,7 +105,7 @@ func TestRunQueryRecoversExistingJobAfterDuplicateInsert(t *testing.T) {
 
 	ctx := context.WithValue(context.Background(), ContextKeyUseStorageApiDisabledClient, false)
 	for range 2 {
-		iterator, rows, err := runQuery(ctx, client, query, false, false, 0, memory.DefaultAllocator)
+		iterator, rows, err := runQuery(ctx, client, query, queryRunOptions{}, memory.DefaultAllocator)
 		if err != nil {
 			t.Fatalf("run query after duplicate insert: %v", err)
 		}
@@ -114,52 +121,137 @@ func TestRunQueryRecoversExistingJobAfterDuplicateInsert(t *testing.T) {
 	}
 }
 
-// A jobs.insert request that outlives the job creation timeout is sent again
-// with the same job ID, and the job the first request created is recovered.
-func TestRunQueryResendsTimedOutJobInsert(t *testing.T) {
-	var insertedJobIDs []string
+type insertAnswer int
+
+const (
+	stall         insertAnswer = iota // no answer, so the client times out
+	created                           // the job, already done
+	alreadyExists                     // 409
+)
+
+// fakeJobsAPI answers each jobs.insert with the next of its answers, and each
+// jobs.get with a finished job.
+type fakeJobsAPI struct {
+	client *bigquery.Client
+
+	mu              sync.Mutex
+	answers         []insertAnswer
+	insertedJobIDs  []string
+	lookupLocations []string
+}
+
+func newFakeJobsAPI(t *testing.T, answers ...insertAnswer) *fakeJobsAPI {
+	api := &fakeJobsAPI{answers: answers}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		jobID := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-		switch {
-		case r.Method == http.MethodPost:
+		jobID := path.Base(r.URL.Path)
+		if r.Method == http.MethodPost {
 			var job struct {
 				JobReference struct {
 					JobID string `json:"jobId"`
 				} `json:"jobReference"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&job); err != nil {
-				t.Errorf("decode submitted job: %v", err)
-			}
-			insertedJobIDs = append(insertedJobIDs, job.JobReference.JobID)
-			if len(insertedJobIDs) == 1 {
-				<-r.Context().Done()
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&job))
+			jobID = job.JobReference.JobID
+			switch api.nextAnswer(t, jobID) {
+			case stall:
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Error("the client never gave up on the stalled jobs.insert")
+				}
+				return
+			case alreadyExists:
+				w.WriteHeader(http.StatusConflict)
+				_, _ = fmt.Fprint(w, `{"error":{"code":409,"message":"Already Exists"}}`)
 				return
 			}
-			w.WriteHeader(http.StatusConflict)
-			_, _ = fmt.Fprint(w, `{"error":{"code":409,"message":"Already Exists: Job duplicate"}}`)
-		case strings.Contains(r.URL.Path, "/jobs/"):
-			_, _ = fmt.Fprintf(w, `{"configuration":{"query":{"query":"SELECT 1"}},"jobReference":{"projectId":"p","jobId":%q},"status":{"state":"DONE"}}`, jobID)
-		default:
-			t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+		} else {
+			api.mu.Lock()
+			api.lookupLocations = append(api.lookupLocations, r.URL.Query().Get("location"))
+			api.mu.Unlock()
 		}
+		_, _ = fmt.Fprintf(w, `{"configuration":{"query":{"query":"SELECT 1"}},"jobReference":{"projectId":"p","jobId":%q},"status":{"state":"DONE"}}`, jobID)
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	client, err := bigquery.NewClient(ctx, "p", option.WithEndpoint(srv.URL+"/bigquery/v2/"), option.WithHTTPClient(srv.Client()), option.WithoutAuthentication())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
+	client, err := bigquery.NewClient(context.Background(), "p", option.WithEndpoint(srv.URL+"/bigquery/v2/"), option.WithHTTPClient(srv.Client()), option.WithoutAuthentication())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	api.client = client
+	return api
+}
 
-	if _, _, err := runQuery(ctx, client, client.Query("SELECT 1"), true, false, 100*time.Millisecond, memory.DefaultAllocator); err != nil {
-		t.Fatalf("run query after a timed-out insert: %v", err)
+func (api *fakeJobsAPI) nextAnswer(t *testing.T, jobID string) insertAnswer {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	n := len(api.insertedJobIDs)
+	api.insertedJobIDs = append(api.insertedJobIDs, jobID)
+	if n >= len(api.answers) {
+		t.Errorf("unexpected jobs.insert number %d", n+1)
+		return created
 	}
-	if len(insertedJobIDs) != 2 || insertedJobIDs[0] != insertedJobIDs[1] {
-		t.Fatalf("want the timed-out insert resent with the same job ID, got %q", insertedJobIDs)
+	return api.answers[n]
+}
+
+func (api *fakeJobsAPI) requests() (insertedJobIDs, lookupLocations []string) {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	return slices.Clone(api.insertedJobIDs), slices.Clone(api.lookupLocations)
+}
+
+func TestRunQueryRecoversJobAfterTimedOutInsert(t *testing.T) {
+	api := newFakeJobsAPI(t, stall, alreadyExists)
+	api.client.Location = "us-west1"
+	run := func(jobID string) error {
+		_, _, err := runQuery(context.Background(), api.client, api.client.Query("SELECT 1"), queryRunOptions{executeUpdate: true, jobID: jobID, jobCreationTimeout: 100 * time.Millisecond}, memory.DefaultAllocator)
+		return err
 	}
+
+	var timeout adbc.Error
+	require.ErrorAs(t, run(""), &timeout)
+	require.Equal(t, adbc.StatusTimeout, timeout.Code)
+	require.Len(t, timeout.Details, 1)
+	require.Equal(t, ErrorDetailJobCreationTimeoutJobID, timeout.Details[0].Key())
+	jobID := timeout.Details[0].(*adbc.TextErrorDetail).Detail
+
+	require.NoError(t, run(jobID))
+
+	insertedJobIDs, lookupLocations := api.requests()
+	assert.Equal(t, []string{jobID, jobID}, insertedJobIDs)
+	assert.Equal(t, []string{"us-west1"}, lookupLocations)
+}
+
+func TestStatementJobIDAndJobCreationTimeoutOptions(t *testing.T) {
+	ctx := context.Background()
+	st := &statement{cnxn: &connectionImpl{}}
+
+	require.NoError(t, st.SetOption(OptionStringQueryJobID, "adbc-1"))
+	jobID, err := st.GetOption(OptionStringQueryJobID)
+	require.NoError(t, err)
+	assert.Equal(t, "adbc-1", jobID)
+
+	require.NoError(t, st.SetOptionInt(OptionIntQueryJobCreationTimeout, 1500))
+	timeout, err := st.GetOptionInt(OptionIntQueryJobCreationTimeout)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1500, timeout)
+
+	// A job ID names one job, but a bound statement runs one job per row.
+	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	rows, _, err := array.RecordFromJSON(memory.DefaultAllocator, schema, strings.NewReader(`[{"id": 1}, {"id": 2}]`))
+	require.NoError(t, err)
+	defer rows.Release()
+	require.NoError(t, st.SetSqlQuery("INSERT INTO t (id) VALUES (?)"))
+	require.NoError(t, st.Bind(ctx, rows))
+	defer st.clearParameters()
+
+	var invalid adbc.Error
+	_, _, err = st.ExecuteQuery(ctx)
+	require.ErrorAs(t, err, &invalid)
+	assert.Equal(t, adbc.StatusInvalidState, invalid.Code)
+	_, err = st.ExecuteUpdate(ctx)
+	require.ErrorAs(t, err, &invalid)
+	assert.Equal(t, adbc.StatusInvalidState, invalid.Code)
 }
 
 // A job that failed with one of jobRetryReasons comes back tagged, without
@@ -192,7 +284,7 @@ func TestRunQueryFailedJob(t *testing.T) {
 			}
 			defer client.Close()
 
-			_, _, err = runQuery(ctx, client, client.Query("SELECT 1"), false, false, 0, memory.DefaultAllocator)
+			_, _, err = runQuery(ctx, client, client.Query("SELECT 1"), queryRunOptions{}, memory.DefaultAllocator)
 
 			var ae adbc.Error
 			tag := ""
