@@ -118,6 +118,11 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 	transformers := make([]func(context.Context, arrow.Array) (arrow.Array, error), len(sc.Fields()))
 	for i, f := range sc.Fields() {
 		srcMeta := types[i]
+		if timeOpts.keepsNativeEncoding(srcMeta.Type) {
+			transformers[i] = identCol
+			fields[i] = f
+			continue
+		}
 		switch strings.ToUpper(srcMeta.Type) {
 		case "FIXED":
 			switch f.Type.ID() {
@@ -235,9 +240,12 @@ type timeOptions struct {
 	losslessTimeUnit bool
 	// See OptionTimestampTZWithOffset.
 	timestampTZWithOffset bool
+	// See OptionNativeTemporalEncoding.
+	nativeTemporalEncoding bool
 }
 
-// set sets OptionLosslessTimeUnit or OptionTimestampTZWithOffset.
+// set sets OptionLosslessTimeUnit, OptionTimestampTZWithOffset or
+// OptionNativeTemporalEncoding.
 func (o *timeOptions) set(key, value string) error {
 	var enabled bool
 	switch value {
@@ -256,15 +264,21 @@ func (o *timeOptions) set(key, value string) error {
 		o.losslessTimeUnit = enabled
 	case OptionTimestampTZWithOffset:
 		o.timestampTZWithOffset = enabled
+	case OptionNativeTemporalEncoding:
+		o.nativeTemporalEncoding = enabled
 	}
 	return nil
 }
 
-// get gets OptionLosslessTimeUnit or OptionTimestampTZWithOffset.
+// get gets OptionLosslessTimeUnit, OptionTimestampTZWithOffset or
+// OptionNativeTemporalEncoding.
 func (o timeOptions) get(key string) string {
 	enabled := o.losslessTimeUnit
-	if key == OptionTimestampTZWithOffset {
+	switch key {
+	case OptionTimestampTZWithOffset:
 		enabled = o.timestampTZWithOffset
+	case OptionNativeTemporalEncoding:
+		enabled = o.nativeTemporalEncoding
 	}
 	if enabled {
 		return adbc.OptionValueEnabled
@@ -280,6 +294,20 @@ func (o timeOptions) timeUnit(scale int64) arrow.TimeUnit {
 		return arrow.TimeUnit((scale + 2) / 3)
 	}
 	return arrow.TimeUnit(scale / 3)
+}
+
+// keepsNativeEncoding reports whether columns of the given Snowflake type are
+// returned in the encoding Snowflake sends them in: see
+// OptionNativeTemporalEncoding.
+func (o timeOptions) keepsNativeEncoding(snowflakeType string) bool {
+	if !o.nativeTemporalEncoding {
+		return false
+	}
+	switch strings.ToUpper(snowflakeType) {
+	case "TIME", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ":
+		return true
+	}
+	return false
 }
 
 func (o timeOptions) timeType(scale int64) arrow.DataType {
@@ -1082,7 +1110,11 @@ func newRecordReader(ctx context.Context, alloc memory.Allocator, ld gosnowflake
 			done:     make(chan struct{}),
 		}
 		close(rdr.done) // No goroutines to wait for
-		rdr.schema, _ = getTransformer(schema, ld, useHighPrecision, timeOpts)
+		// The schema of results without rows is converted even with
+		// OptionNativeTemporalEncoding: their encoding is not known.
+		schemaOpts := timeOpts
+		schemaOpts.nativeTemporalEncoding = false
+		rdr.schema, _ = getTransformer(schema, ld, useHighPrecision, schemaOpts)
 		return rdr, nil
 	}
 
