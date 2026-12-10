@@ -296,15 +296,18 @@ func (suite *SnowflakeTests) TestTemporalNativeEncoding() {
 		}
 	}
 
-	// years no Arrow timestamp unit holds with nanoseconds
+	// years no Arrow timestamp unit holds with nanoseconds, and a column of
+	// another type, which is still converted
 	stmt, err := suite.cnxn.NewStatement()
 	suite.Require().NoError(err)
 	defer validation.CheckedClose(suite.T(), stmt)
 	suite.Require().NoError(stmt.SetOption(driver.OptionNativeTemporalEncoding, adbc.OptionValueEnabled))
+	suite.Require().NoError(stmt.SetOption(driver.OptionUseHighPrecision, adbc.OptionValueDisabled))
 	suite.Require().NoError(stmt.SetSqlQuery(`SELECT
 		'9999-12-31 23:59:59.999999999'::TIMESTAMP_NTZ(9) AS ntz,
 		'0001-01-01 00:00:00.000000001 -02:30'::TIMESTAMP_TZ(9) AS tz,
-		NULL::TIMESTAMP_NTZ(9) AS n`))
+		NULL::TIMESTAMP_NTZ(9) AS n,
+		1.25::NUMBER(10, 2) AS d`))
 	rdr, _, err := stmt.ExecuteQuery(suite.ctx)
 	suite.Require().NoError(err)
 	defer rdr.Release()
@@ -318,4 +321,6 @@ func (suite *SnowflakeTests) TestTemporalNativeEncoding() {
 	suite.True(time.Date(0001, 1, 1, 2, 30, 0, 1, time.UTC).Equal(got), "TZ: %s", got)
 	suite.EqualValues(-150, offset)
 	suite.True(rec.Column(2).IsNull(0))
+	suite.Require().Equal(arrow.PrimitiveTypes.Float64, rec.Column(3).DataType())
+	suite.Equal(1.25, rec.Column(3).(*array.Float64).Value(0))
 }

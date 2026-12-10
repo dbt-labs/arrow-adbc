@@ -118,11 +118,6 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 	transformers := make([]func(context.Context, arrow.Array) (arrow.Array, error), len(sc.Fields()))
 	for i, f := range sc.Fields() {
 		srcMeta := types[i]
-		if timeOpts.keepsNativeEncoding(srcMeta.Type) {
-			transformers[i] = identCol
-			fields[i] = f
-			continue
-		}
 		switch strings.ToUpper(srcMeta.Type) {
 		case "FIXED":
 			switch f.Type.ID() {
@@ -189,6 +184,11 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 				}
 			}
 		case "TIME":
+			if timeOpts.nativeTemporalEncoding {
+				// see OptionNativeTemporalEncoding
+				transformers[i] = identCol
+				break
+			}
 			dt := timeOpts.timeType(srcMeta.Scale)
 			f.Type = dt
 			scale := srcMeta.Scale
@@ -196,6 +196,11 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 				return convertTimes(ctx, a, dt, scale)
 			}
 		case "TIMESTAMP_NTZ", "TIMESTAMP_LTZ":
+			if timeOpts.nativeTemporalEncoding {
+				// see OptionNativeTemporalEncoding
+				transformers[i] = identCol
+				break
+			}
 			dt := &arrow.TimestampType{Unit: timeOpts.timestampUnit(srcMeta.Scale)}
 			if strings.ToUpper(srcMeta.Type) == "TIMESTAMP_LTZ" {
 				dt.TimeZone = "UTC"
@@ -206,6 +211,11 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 				return convertTimestamps(ctx, a, dt, scale, timeOpts.maxTimestampPrecision)
 			}
 		case "TIMESTAMP_TZ":
+			if timeOpts.nativeTemporalEncoding {
+				// see OptionNativeTemporalEncoding
+				transformers[i] = identCol
+				break
+			}
 			// we convert each value to UTC since we have timezone information
 			// with the data that lets us do so.
 			dt := &arrow.TimestampType{TimeZone: "UTC", Unit: timeOpts.timestampUnit(srcMeta.Scale)}
@@ -294,20 +304,6 @@ func (o timeOptions) timeUnit(scale int64) arrow.TimeUnit {
 		return arrow.TimeUnit((scale + 2) / 3)
 	}
 	return arrow.TimeUnit(scale / 3)
-}
-
-// keepsNativeEncoding reports whether columns of the given Snowflake type are
-// returned in the encoding Snowflake sends them in: see
-// OptionNativeTemporalEncoding.
-func (o timeOptions) keepsNativeEncoding(snowflakeType string) bool {
-	if !o.nativeTemporalEncoding {
-		return false
-	}
-	switch strings.ToUpper(snowflakeType) {
-	case "TIME", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ":
-		return true
-	}
-	return false
 }
 
 func (o timeOptions) timeType(scale int64) arrow.DataType {
