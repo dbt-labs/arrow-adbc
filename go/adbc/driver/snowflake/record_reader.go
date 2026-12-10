@@ -184,6 +184,10 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 				}
 			}
 		case "TIME":
+			if timeOpts.nativeTemporalEncoding {
+				transformers[i] = identCol
+				break
+			}
 			dt := timeOpts.timeType(srcMeta.Scale)
 			f.Type = dt
 			scale := srcMeta.Scale
@@ -191,6 +195,10 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 				return convertTimes(ctx, a, dt, scale)
 			}
 		case "TIMESTAMP_NTZ", "TIMESTAMP_LTZ":
+			if timeOpts.nativeTemporalEncoding {
+				transformers[i] = identCol
+				break
+			}
 			dt := &arrow.TimestampType{Unit: timeOpts.timestampUnit(srcMeta.Scale)}
 			if strings.ToUpper(srcMeta.Type) == "TIMESTAMP_LTZ" {
 				dt.TimeZone = "UTC"
@@ -201,6 +209,10 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 				return convertTimestamps(ctx, a, dt, scale, timeOpts.maxTimestampPrecision)
 			}
 		case "TIMESTAMP_TZ":
+			if timeOpts.nativeTemporalEncoding {
+				transformers[i] = identCol
+				break
+			}
 			// we convert each value to UTC since we have timezone information
 			// with the data that lets us do so.
 			dt := &arrow.TimestampType{TimeZone: "UTC", Unit: timeOpts.timestampUnit(srcMeta.Scale)}
@@ -235,9 +247,12 @@ type timeOptions struct {
 	losslessTimeUnit bool
 	// See OptionTimestampTZWithOffset.
 	timestampTZWithOffset bool
+	// See OptionNativeTemporalEncoding.
+	nativeTemporalEncoding bool
 }
 
-// set sets OptionLosslessTimeUnit or OptionTimestampTZWithOffset.
+// set sets OptionLosslessTimeUnit, OptionTimestampTZWithOffset or
+// OptionNativeTemporalEncoding.
 func (o *timeOptions) set(key, value string) error {
 	var enabled bool
 	switch value {
@@ -256,15 +271,21 @@ func (o *timeOptions) set(key, value string) error {
 		o.losslessTimeUnit = enabled
 	case OptionTimestampTZWithOffset:
 		o.timestampTZWithOffset = enabled
+	case OptionNativeTemporalEncoding:
+		o.nativeTemporalEncoding = enabled
 	}
 	return nil
 }
 
-// get gets OptionLosslessTimeUnit or OptionTimestampTZWithOffset.
+// get gets OptionLosslessTimeUnit, OptionTimestampTZWithOffset or
+// OptionNativeTemporalEncoding.
 func (o timeOptions) get(key string) string {
 	enabled := o.losslessTimeUnit
-	if key == OptionTimestampTZWithOffset {
+	switch key {
+	case OptionTimestampTZWithOffset:
 		enabled = o.timestampTZWithOffset
+	case OptionNativeTemporalEncoding:
+		enabled = o.nativeTemporalEncoding
 	}
 	if enabled {
 		return adbc.OptionValueEnabled
@@ -1082,7 +1103,11 @@ func newRecordReader(ctx context.Context, alloc memory.Allocator, ld gosnowflake
 			done:     make(chan struct{}),
 		}
 		close(rdr.done) // No goroutines to wait for
-		rdr.schema, _ = getTransformer(schema, ld, useHighPrecision, timeOpts)
+		// The schema of results without rows is converted even with
+		// OptionNativeTemporalEncoding: their encoding is not known.
+		schemaOpts := timeOpts
+		schemaOpts.nativeTemporalEncoding = false
+		rdr.schema, _ = getTransformer(schema, ld, useHighPrecision, schemaOpts)
 		return rdr, nil
 	}
 

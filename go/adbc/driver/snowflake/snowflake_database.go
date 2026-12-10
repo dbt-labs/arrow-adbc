@@ -190,7 +190,7 @@ func (d *databaseImpl) GetOption(key string) (string, error) {
 			return adbc.OptionValueEnabled, nil
 		}
 		return adbc.OptionValueDisabled, nil
-	case OptionLosslessTimeUnit, OptionTimestampTZWithOffset:
+	case OptionLosslessTimeUnit, OptionTimestampTZWithOffset, OptionNativeTemporalEncoding:
 		return d.timeOptions.get(key), nil
 	case OptionMaxTimestampPrecision:
 		switch d.timeOptions.maxTimestampPrecision {
@@ -588,7 +588,7 @@ func (d *databaseImpl) SetOptionInternal(k string, v string, cnOptions *map[stri
 				Code: adbc.StatusInvalidArgument,
 			}
 		}
-	case OptionLosslessTimeUnit, OptionTimestampTZWithOffset:
+	case OptionLosslessTimeUnit, OptionTimestampTZWithOffset, OptionNativeTemporalEncoding:
 		if err := d.timeOptions.set(k, v); err != nil {
 			return err
 		}
