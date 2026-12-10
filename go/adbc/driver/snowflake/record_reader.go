@@ -185,7 +185,6 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 			}
 		case "TIME":
 			if timeOpts.nativeTemporalEncoding {
-				// see OptionNativeTemporalEncoding
 				transformers[i] = identCol
 				break
 			}
@@ -197,7 +196,6 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 			}
 		case "TIMESTAMP_NTZ", "TIMESTAMP_LTZ":
 			if timeOpts.nativeTemporalEncoding {
-				// see OptionNativeTemporalEncoding
 				transformers[i] = identCol
 				break
 			}
@@ -212,7 +210,6 @@ func getTransformer(sc *arrow.Schema, ld gosnowflake.ArrowStreamLoader, useHighP
 			}
 		case "TIMESTAMP_TZ":
 			if timeOpts.nativeTemporalEncoding {
-				// see OptionNativeTemporalEncoding
 				transformers[i] = identCol
 				break
 			}
