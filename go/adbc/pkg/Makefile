@@ -33,10 +33,14 @@ endif
 # netgo forces Go's pure-DNS resolver, but on Windows it breaks localhost
 # resolution when a custom DNS server is set, because the default Windows
 # hosts file leaves the localhost entries commented out.
-ifeq ($(GOOS),windows)
-	BUILD_TAGS := driverlib
-else
+# On macOS netgo compiles out the system resolver, which split-DNS VPN clients
+# need. The pure-Go resolver stays the default there through a //go:debug
+# directive in each driver's resolver_darwin.go, so GODEBUG=netdns=cgo can
+# switch to the system resolver at runtime.
+ifeq ($(GOOS),linux)
 	BUILD_TAGS := driverlib,netgo
+else
+	BUILD_TAGS := driverlib
 endif
 
 ifeq ($(GOOS),windows)
