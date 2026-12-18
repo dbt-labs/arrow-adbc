@@ -60,12 +60,19 @@ type reader struct {
 func checkContext(ctx context.Context, maybeErr error) error {
 	if maybeErr != nil {
 		return maybeErr
-	} else if errors.Is(ctx.Err(), context.Canceled) {
-		return adbc.Error{Msg: ctx.Err().Error(), Code: adbc.StatusCancelled}
-	} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return adbc.Error{Msg: ctx.Err().Error(), Code: adbc.StatusTimeout}
 	}
-	return ctx.Err()
+	return contextError(ctx.Err())
+}
+
+func contextError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return adbc.Error{Msg: err.Error(), Code: adbc.StatusCancelled}
+	case errors.Is(err, context.DeadlineExceeded):
+		return adbc.Error{Msg: err.Error(), Code: adbc.StatusTimeout}
+	default:
+		return err
+	}
 }
 
 func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Query, executeUpdate bool, linkFailedJob bool, alloc memory.Allocator) (bigquery.ArrowIterator, int64, error) {
@@ -81,14 +88,18 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 	if err != nil {
 		return nil, -1, err
 	}
-	if executeUpdate {
-		return nil, 0, nil
+	// Dry runs do not have a job to poll.
+	if executeUpdate && query.DryRun {
+		query.JobID = ""
+		return nil, -1, nil
 	}
 
 	// The project id, location, and job id are all URL-safe:
 	// Project id and job id can only contain URL safe characters: https://cloud.google.com/bigquery/docs/reference/rest/v2/JobReference
 	// Locations are also URL-safe, listed here: https://cloud.google.com/bigquery/docs/locations
-	jobLink := fmt.Sprintf("https://console.cloud.google.com/bigquery?project=%s&j=bq:%s:%s&page=queryresults", job.ProjectID(), job.Location(), job.ID())
+	jobLink := func() string {
+		return fmt.Sprintf("https://console.cloud.google.com/bigquery?project=%s&j=bq:%s:%s&page=queryresults", job.ProjectID(), job.Location(), job.ID())
+	}
 	// Return terminal failures before Job.Read gets stuck polling them.
 	// The client decides whether to retry
 	status, err := waitForQueryJob(ctx, job)
@@ -103,14 +114,36 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 			Details: []adbc.ErrorDetail{&adbc.TextErrorDetail{Name: ErrorDetailJobErrorReason, Detail: jobErr.Reason}},
 		}
 		if linkFailedJob {
-			err.Msg += fmt.Sprintf(" (Query: %s)", jobLink)
+			err.Msg += fmt.Sprintf(" (Query: %s)", jobLink())
 		}
 		return nil, -1, err
+	}
+	if executeUpdate {
+		if err := status.Err(); err != nil {
+			if linkFailedJob {
+				return nil, -1, fmt.Errorf("%w (Query: %s)", err, jobLink())
+			}
+			return nil, -1, err
+		}
+
+		query.JobID = job.ID()
+		if status.Statistics != nil {
+			if stats, ok := status.Statistics.Details.(*bigquery.QueryStatistics); ok {
+				if dml := stats.DMLStats; dml != nil {
+					return nil, dml.InsertedRowCount + dml.DeletedRowCount + dml.UpdatedRowCount, nil
+				}
+				// The SDK cannot distinguish a missing legacy count from zero.
+				if stats.NumDMLAffectedRows > 0 {
+					return nil, stats.NumDMLAffectedRows, nil
+				}
+			}
+		}
+		return nil, -1, nil
 	}
 	iter, err := job.Read(ctx)
 	if err != nil {
 		if linkFailedJob {
-			return nil, -1, fmt.Errorf("%w (Query: %s)", err, jobLink)
+			return nil, -1, fmt.Errorf("%w (Query: %s)", err, jobLink())
 		}
 		return nil, -1, err
 	}
@@ -120,12 +153,12 @@ func runQuery(ctx context.Context, client *bigquery.Client, query *bigquery.Quer
 	if iter.TotalRows > 0 {
 		if !useLegacyAPI {
 			if !iter.IsAccelerated() {
-				return nil, -1, fmt.Errorf("Storage API is not available for query: %s", jobLink)
+				return nil, -1, fmt.Errorf("Storage API is not available for query: %s", jobLink())
 			}
 			// Storage API is available, use it
 			if arrowIterator, err = iter.ArrowIterator(); err != nil {
 				if linkFailedJob {
-					return nil, -1, fmt.Errorf("%w (Query: %s)", err, jobLink)
+					return nil, -1, fmt.Errorf("%w (Query: %s)", err, jobLink())
 				}
 				return nil, -1, err
 			}

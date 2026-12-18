@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/aiplatform/apiv1/aiplatformpb"
@@ -74,6 +75,7 @@ type statement struct {
 	resultRecordBufferSize      int
 	prefetchConcurrency         int
 	useStorageApiDisabledClient bool
+	lastUpdateJobID             atomic.Value
 
 	// Ingest related fields
 	ingestPath          string
@@ -225,6 +227,9 @@ func (st *statement) GetOption(key string) (string, error) {
 		return st.queryConfig.Reservation, nil
 	case OptionBoolQueryLinkFailedJob:
 		return strconv.FormatBool(st.linkFailedJob), nil
+	case OptionStringLastUpdateJobID:
+		id, _ := st.lastUpdateJobID.Load().(string)
+		return id, nil
 	case OptionBoolUseStorageApiDisabledClient:
 		return strconv.FormatBool(st.useStorageApiDisabledClient), nil
 	case OptionStringIngestFileDelimiter:
@@ -606,39 +611,55 @@ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int6
 // ExecuteUpdate executes a statement that does not generate a result
 // set. It returns the number of rows affected if known, otherwise -1.
 func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
+	st.lastUpdateJobID.Store("")
 	boundParameters, err := st.getBoundParameterReader()
 	if err != nil {
 		return -1, err
 	}
 
+	query := st.query()
 	if boundParameters == nil {
-		_, totalRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
-		if err != nil {
-			return -1, err
+		_, rows, err := runQuery(ctx, st.queryClient(), query, true, st.linkFailedJob, st.alloc)
+		if err == nil {
+			st.lastUpdateJobID.Store(query.JobID)
 		}
-		return totalRows, nil
-	} else {
-		totalRows := int64(0)
-		for boundParameters.Next() {
-			values := boundParameters.RecordBatch()
-			for i := 0; i < int(values.NumRows()); i++ {
-				parameters, err := getQueryParameter(values, i, st.parameterMode)
-				if err != nil {
-					return -1, err
-				}
-				if parameters != nil {
-					st.queryConfig.Parameters = parameters
-				}
+		return rows, contextError(err)
+	}
 
-				_, currentRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
-				if err != nil {
-					return -1, err
+	client := st.queryClient()
+	var totalRows int64
+	completed := false
+	for boundParameters.Next() {
+		batch := boundParameters.RecordBatch()
+		for i := 0; i < int(batch.NumRows()); i++ {
+			query.Parameters, err = getQueryParameter(batch, i, st.parameterMode)
+			if err != nil {
+				return -1, err
+			}
+			_, rows, err := runQuery(ctx, client, query, true, st.linkFailedJob, st.alloc)
+			if err != nil {
+				// Do not signal that the whole update can be retried after a job succeeded.
+				if jobErr, ok := errors.AsType[adbc.Error](err); completed && ok {
+					jobErr.Details = slices.DeleteFunc(jobErr.Details, func(detail adbc.ErrorDetail) bool {
+						return detail.Key() == ErrorDetailJobErrorReason
+					})
+					err = jobErr
 				}
-				totalRows += currentRows
+				return -1, contextError(err)
+			}
+			completed = true
+			if rows < 0 {
+				totalRows = -1
+			} else if totalRows >= 0 {
+				totalRows += rows
 			}
 		}
-		return totalRows, nil
 	}
+	if err := boundParameters.Err(); err != nil {
+		return -1, err
+	}
+	st.lastUpdateJobID.Store(query.JobID)
+	return totalRows, nil
 }
 
 // ExecuteSchema gets the schema of the result set of a query without executing it.
