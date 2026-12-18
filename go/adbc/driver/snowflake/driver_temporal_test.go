@@ -19,6 +19,7 @@ package snowflake_test
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -181,4 +182,145 @@ func (suite *SnowflakeTests) TestTemporalTimestampTZWithOffset() {
 	defer rdr.Release()
 	// the arrow.timestamp_with_offset canonical extension type
 	suite.Equal(extensions.NewTimestampWithOffsetType(arrow.Microsecond), rdr.Schema().Field(0).Type)
+}
+
+// nativeTemporal reads a value of a column returned with
+// OptionNativeTemporalEncoding: the time since the epoch (since midnight for
+// TIME) and, for TIMESTAMP_TZ, the time zone offset in minutes.
+func nativeTemporal(field arrow.Field, col arrow.Array, row int) (time.Time, int64, error) {
+	s, ok := field.Metadata.GetValue("scale")
+	if !ok {
+		return time.Time{}, 0, fmt.Errorf("no scale in the metadata of %s", field.Name)
+	}
+	scale, err := strconv.Atoi(s)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	ticks := func(v int64) time.Time {
+		unit := pow10(scale)
+		sec, frac := v/unit, v%unit
+		if frac < 0 {
+			sec, frac = sec-1, frac+unit
+		}
+		return time.Unix(sec, frac*pow10(9-scale)).UTC()
+	}
+	integer := func(a arrow.Array) (int64, error) {
+		switch a := a.(type) {
+		case *array.Int64:
+			return a.Value(row), nil
+		case *array.Int32:
+			return int64(a.Value(row)), nil
+		}
+		return 0, fmt.Errorf("unexpected %s in %s", a.DataType(), field.Name)
+	}
+
+	s2, ok := col.(*array.Struct)
+	if !ok {
+		v, err := integer(col)
+		return ticks(v), 0, err
+	}
+	var epoch, fraction, timezone arrow.Array
+	st := s2.DataType().(*arrow.StructType)
+	for i, f := range st.Fields() {
+		switch f.Name {
+		case "epoch":
+			epoch = s2.Field(i)
+		case "fraction":
+			fraction = s2.Field(i)
+		case "timezone":
+			timezone = s2.Field(i)
+		}
+	}
+	if epoch == nil {
+		return time.Time{}, 0, fmt.Errorf("no epoch in %s", field.Name)
+	}
+	e, err := integer(epoch)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	t := ticks(e)
+	if fraction != nil {
+		f, err := integer(fraction)
+		if err != nil {
+			return time.Time{}, 0, err
+		}
+		t = time.Unix(e, f).UTC()
+	}
+	var offset int64
+	if timezone != nil {
+		tz, err := integer(timezone)
+		if err != nil {
+			return time.Time{}, 0, err
+		}
+		offset = tz - 1440
+	}
+	return t, offset, nil
+}
+
+// The values are exact at every scale, whatever OptionLosslessTimeUnit and
+// OptionTimestampTZWithOffset are.
+func (suite *SnowflakeTests) TestTemporalNativeEncoding() {
+	for _, opts := range []map[string]string{
+		{driver.OptionNativeTemporalEncoding: adbc.OptionValueEnabled},
+		{
+			driver.OptionNativeTemporalEncoding: adbc.OptionValueEnabled,
+			driver.OptionLosslessTimeUnit:       adbc.OptionValueEnabled,
+			driver.OptionTimestampTZWithOffset:  adbc.OptionValueEnabled,
+		},
+	} {
+		for scale := 0; scale <= 9; scale++ {
+			rec := suite.queryTemporal(scale, opts)
+			msg := fmt.Sprintf("%v: scale %d", opts, scale)
+			for row, v := range temporalTestValues {
+				want := v.Truncate(time.Duration(pow10(9 - scale)))
+				midnight := time.Date(want.Year(), want.Month(), want.Day(), 0, 0, 0, 0, time.UTC)
+				for col := 1; col <= 4; col++ {
+					field := rec.Schema().Field(col)
+					logicalType, _ := field.Metadata.GetValue("logicalType")
+					got, offset, err := nativeTemporal(field, rec.Column(col), row)
+					suite.Require().NoError(err, "%s: %s", msg, field.Name)
+					switch logicalType {
+					case "TIME":
+						suite.Equal(want.Sub(midnight), got.Sub(time.Unix(0, 0).UTC()), "%s: TIME row %d", msg, row)
+					case "TIMESTAMP_NTZ", "TIMESTAMP_LTZ":
+						suite.True(want.Equal(got), "%s: %s row %d: %s", msg, logicalType, row, got)
+					case "TIMESTAMP_TZ":
+						suite.True(want.Equal(got), "%s: TZ row %d: %s", msg, row, got)
+						suite.EqualValues(330, offset, "%s: TZ offset row %d", msg, row)
+					default:
+						suite.Failf("unexpected logicalType", "%s: %s: %q", msg, field.Name, logicalType)
+					}
+				}
+			}
+			rec.Release()
+		}
+	}
+
+	// years no Arrow timestamp unit holds with nanoseconds, and a column of
+	// another type, which is still converted
+	stmt, err := suite.cnxn.NewStatement()
+	suite.Require().NoError(err)
+	defer validation.CheckedClose(suite.T(), stmt)
+	suite.Require().NoError(stmt.SetOption(driver.OptionNativeTemporalEncoding, adbc.OptionValueEnabled))
+	suite.Require().NoError(stmt.SetOption(driver.OptionUseHighPrecision, adbc.OptionValueDisabled))
+	suite.Require().NoError(stmt.SetSqlQuery(`SELECT
+		'9999-12-31 23:59:59.999999999'::TIMESTAMP_NTZ(9) AS ntz,
+		'0001-01-01 00:00:00.000000001 -02:30'::TIMESTAMP_TZ(9) AS tz,
+		NULL::TIMESTAMP_NTZ(9) AS n,
+		1.25::NUMBER(10, 2) AS d`))
+	rdr, _, err := stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+	suite.Require().True(rdr.Next(), "%v", rdr.Err())
+	rec := rdr.RecordBatch()
+	got, _, err := nativeTemporal(rec.Schema().Field(0), rec.Column(0), 0)
+	suite.Require().NoError(err)
+	suite.True(time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC).Equal(got), "NTZ: %s", got)
+	got, offset, err := nativeTemporal(rec.Schema().Field(1), rec.Column(1), 0)
+	suite.Require().NoError(err)
+	suite.True(time.Date(0001, 1, 1, 2, 30, 0, 1, time.UTC).Equal(got), "TZ: %s", got)
+	suite.EqualValues(-150, offset)
+	suite.True(rec.Column(2).IsNull(0))
+	suite.Require().Equal(arrow.PrimitiveTypes.Float64, rec.Column(3).DataType())
+	suite.Equal(1.25, rec.Column(3).(*array.Float64).Value(0))
 }

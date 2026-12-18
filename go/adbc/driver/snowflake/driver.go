@@ -114,6 +114,19 @@ const (
 	// converted to UTC and their offsets are dropped. Can be set on the
 	// database, the connection or the statement.
 	OptionTimestampTZWithOffset = "adbc.snowflake.sql.client_option.timestamp_tz_with_offset"
+	// OptionNativeTemporalEncoding, when enabled, returns the TIME and
+	// TIMESTAMP_* columns of Arrow results in the encoding Snowflake sends
+	// them in, unconverted: integers of 10^-scale seconds, or structs of
+	// such an integer or of epoch seconds and a nanosecond fraction, and for
+	// TIMESTAMP_TZ the time zone offset in minutes plus 1440. Their field
+	// metadata (logicalType, scale) tells how to read them. The values are
+	// exact for every scale and year, which no Arrow timestamp unit is: see
+	// OptionMaxTimestampPrecision. For these columns, it takes precedence
+	// over OptionLosslessTimeUnit, OptionTimestampTZWithOffset and
+	// OptionMaxTimestampPrecision. JSON results, and the schema of results
+	// without rows, are converted as without it. Disabled by default. Can be
+	// set on the database, the connection or the statement.
+	OptionNativeTemporalEncoding = "adbc.snowflake.sql.client_option.native_temporal_encoding"
 
 	// OptionStreamRetryEnabled controls whether batch reads from Snowflake
 	// use a retry-based approach that buffers entire batches and retries on
