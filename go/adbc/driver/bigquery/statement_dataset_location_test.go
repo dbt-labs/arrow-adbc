@@ -127,3 +127,15 @@ func TestExecuteGetDatasetLocation(t *testing.T) {
 	_, _, err = st.ExecuteQuery(context.Background())
 	assert.ErrorContains(t, err, "cannot execute without a query")
 }
+
+func TestQueryOmitsDefaultDatasetWithoutDatasetID(t *testing.T) {
+	client, err := bigquery.NewClient(context.Background(), "p", option.WithoutAuthentication())
+	require.NoError(t, err)
+	defer client.Close()
+
+	st := &statement{cnxn: &connectionImpl{client: client}, queryConfig: bigquery.QueryConfig{DefaultProjectID: "p"}}
+	require.Empty(t, st.query().DefaultProjectID)
+
+	st.queryConfig.DefaultDatasetID = "d"
+	require.Equal(t, "p", st.query().DefaultProjectID)
+}
