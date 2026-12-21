@@ -23,6 +23,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"io"
+	"strconv"
 	"sync/atomic"
 
 	"github.com/apache/arrow-adbc/go/adbc"
@@ -34,6 +35,10 @@ import (
 
 const (
 	MetadataKeyDatabricksQueryID = "DATABRICKS_QUERY_ID"
+	// MetadataKeyDatabricksNumModifiedRows is the number of rows the statement
+	// modified, as a decimal string. It is only present when the server reported a
+	// count, so a missing key means "not reported" (DDL, views) and "0" means zero.
+	MetadataKeyDatabricksNumModifiedRows = "DATABRICKS:num_modified_rows"
 )
 
 // Check if the rows interface supports IPC streams
@@ -91,9 +96,20 @@ func newIPCReaderAdapter(ctx context.Context, rows dbsqlrows.Rows, queryID strin
 		}
 	}
 
+	extraMeta := map[string]string{}
 	if queryID != "" {
+		extraMeta[MetadataKeyDatabricksQueryID] = queryID
+	}
+	if p, ok := rows.(dbsqlrows.RowsAffectedProvider); ok {
+		if n := p.RowsAffected(); n >= 0 {
+			extraMeta[MetadataKeyDatabricksNumModifiedRows] = strconv.FormatInt(n, 10)
+		}
+	}
+	if len(extraMeta) > 0 {
 		meta := schema.Metadata().ToMap()
-		meta[MetadataKeyDatabricksQueryID] = queryID
+		for k, v := range extraMeta {
+			meta[k] = v
+		}
 
 		finalMeta := arrow.MetadataFrom(meta)
 		schema = arrow.NewSchema(schema.Fields(), &finalMeta)
