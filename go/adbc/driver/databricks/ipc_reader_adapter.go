@@ -23,6 +23,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"sync/atomic"
 
@@ -107,9 +108,7 @@ func newIPCReaderAdapter(ctx context.Context, rows dbsqlrows.Rows, queryID strin
 	}
 	if len(extraMeta) > 0 {
 		meta := schema.Metadata().ToMap()
-		for k, v := range extraMeta {
-			meta[k] = v
-		}
+		maps.Copy(meta, extraMeta)
 
 		finalMeta := arrow.MetadataFrom(meta)
 		schema = arrow.NewSchema(schema.Fields(), &finalMeta)
