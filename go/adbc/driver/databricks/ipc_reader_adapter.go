@@ -23,7 +23,6 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"io"
-	"maps"
 	"strconv"
 	"sync/atomic"
 
@@ -97,22 +96,17 @@ func newIPCReaderAdapter(ctx context.Context, rows dbsqlrows.Rows, queryID strin
 		}
 	}
 
-	extraMeta := map[string]string{}
+	meta := schema.Metadata().ToMap()
 	if queryID != "" {
-		extraMeta[MetadataKeyDatabricksQueryID] = queryID
+		meta[MetadataKeyDatabricksQueryID] = queryID
 	}
 	if p, ok := rows.(dbsqlrows.RowsAffectedProvider); ok {
 		if n := p.RowsAffected(); n >= 0 {
-			extraMeta[MetadataKeyDatabricksNumModifiedRows] = strconv.FormatInt(n, 10)
+			meta[MetadataKeyDatabricksNumModifiedRows] = strconv.FormatInt(n, 10)
 		}
 	}
-	if len(extraMeta) > 0 {
-		meta := schema.Metadata().ToMap()
-		maps.Copy(meta, extraMeta)
-
-		finalMeta := arrow.MetadataFrom(meta)
-		schema = arrow.NewSchema(schema.Fields(), &finalMeta)
-	}
+	finalMeta := arrow.MetadataFrom(meta)
+	schema = arrow.NewSchema(schema.Fields(), &finalMeta)
 
 	adapter := &ipcReaderAdapter{
 		refCount:        1,
