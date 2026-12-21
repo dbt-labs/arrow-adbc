@@ -41,14 +41,15 @@ import (
 var (
 	drv         = gosnowflake.SnowflakeDriver{}
 	authTypeMap = map[string]gosnowflake.AuthType{
-		OptionValueAuthSnowflake:       gosnowflake.AuthTypeSnowflake,
-		OptionValueAuthOAuth:           gosnowflake.AuthTypeOAuth,
-		OptionValueAuthExternalBrowser: gosnowflake.AuthTypeExternalBrowser,
-		OptionValueAuthOkta:            gosnowflake.AuthTypeOkta,
-		OptionValueAuthJwt:             gosnowflake.AuthTypeJwt,
-		OptionValueAuthUserPassMFA:     gosnowflake.AuthTypeUsernamePasswordMFA,
-		OptionValueAuthPat:             gosnowflake.AuthTypePat,
-		OptionValueAuthWIF:             gosnowflake.AuthTypeWorkloadIdentityFederation,
+		OptionValueAuthSnowflake:              gosnowflake.AuthTypeSnowflake,
+		OptionValueAuthOAuth:                  gosnowflake.AuthTypeOAuth,
+		OptionValueAuthOAuthAuthorizationCode: gosnowflake.AuthTypeOAuthAuthorizationCode,
+		OptionValueAuthExternalBrowser:        gosnowflake.AuthTypeExternalBrowser,
+		OptionValueAuthOkta:                   gosnowflake.AuthTypeOkta,
+		OptionValueAuthJwt:                    gosnowflake.AuthTypeJwt,
+		OptionValueAuthUserPassMFA:            gosnowflake.AuthTypeUsernamePasswordMFA,
+		OptionValueAuthPat:                    gosnowflake.AuthTypePat,
+		OptionValueAuthWIF:                    gosnowflake.AuthTypeWorkloadIdentityFederation,
 	}
 )
 
@@ -82,11 +83,11 @@ type databaseImpl struct {
 	clientSecret string
 	refreshToken string
 
-	useHighPrecision      bool
-	streamRetryEnabled    bool
-	boundedPrefetch       bool
-	maxTimestampPrecision MaxTimestampPrecision
-	defaultAppName        string
+	useHighPrecision   bool
+	streamRetryEnabled bool
+	boundedPrefetch    bool
+	timeOptions        timeOptions
+	defaultAppName     string
 }
 
 func (d *databaseImpl) GetOption(key string) (string, error) {
@@ -138,6 +139,10 @@ func (d *databaseImpl) GetOption(key string) (string, error) {
 		return strconv.FormatUint(uint64(d.cfg.OCSPFailOpen), 10), nil
 	case OptionAuthToken:
 		return d.cfg.Token, nil
+	case OptionOAuthClientID:
+		return d.cfg.OauthClientID, nil
+	case OptionOAuthClientSecret:
+		return d.cfg.OauthClientSecret, nil
 	case OptionAuthOktaUrl:
 		return d.cfg.OktaURL.String(), nil
 	case OptionKeepSessionAlive:
@@ -185,8 +190,10 @@ func (d *databaseImpl) GetOption(key string) (string, error) {
 			return adbc.OptionValueEnabled, nil
 		}
 		return adbc.OptionValueDisabled, nil
+	case OptionLosslessTimeUnit, OptionTimestampTZWithOffset:
+		return d.timeOptions.get(key), nil
 	case OptionMaxTimestampPrecision:
-		switch d.maxTimestampPrecision {
+		switch d.timeOptions.maxTimestampPrecision {
 		case Microseconds:
 			return OptionValueMicroseconds, nil
 		case NanosecondsNoOverflow:
@@ -390,6 +397,10 @@ func (d *databaseImpl) SetOptionInternal(k string, v string, cnOptions *map[stri
 		}
 	case OptionAuthToken:
 		d.cfg.Token = v
+	case OptionOAuthClientID:
+		d.cfg.OauthClientID = v
+	case OptionOAuthClientSecret:
+		d.cfg.OauthClientSecret = v
 	case OptionAuthOktaUrl:
 		d.cfg.OktaURL, err = url.Parse(v)
 		if err != nil {
@@ -577,10 +588,14 @@ func (d *databaseImpl) SetOptionInternal(k string, v string, cnOptions *map[stri
 				Code: adbc.StatusInvalidArgument,
 			}
 		}
+	case OptionLosslessTimeUnit, OptionTimestampTZWithOffset:
+		if err := d.timeOptions.set(k, v); err != nil {
+			return err
+		}
 	case OptionMaxTimestampPrecision:
 		switch v {
 		case OptionValueNanoseconds, OptionValueNanosecondsNoOverflow, OptionValueMicroseconds:
-			d.maxTimestampPrecision = maxTimestampPrecisionMap[v]
+			d.timeOptions.maxTimestampPrecision = maxTimestampPrecisionMap[v]
 		default:
 			return adbc.Error{
 				Msg:  fmt.Sprintf("Invalid value for database option '%s': '%s'", OptionMaxTimestampPrecision, v),
@@ -620,11 +635,11 @@ func (d *databaseImpl) Open(ctx context.Context) (adbcConnection adbc.Connection
 		// default enable high precision
 		// SetOption(OptionUseHighPrecision, adbc.OptionValueDisabled) to
 		// get Int64/Float64 instead
-		useHighPrecision:      d.useHighPrecision,
-		streamRetryEnabled:    d.streamRetryEnabled,
-		boundedPrefetch:       d.boundedPrefetch,
-		maxTimestampPrecision: d.maxTimestampPrecision,
-		ConnectionImplBase:    driverbase.NewConnectionImplBase(&d.DatabaseImplBase),
+		useHighPrecision:   d.useHighPrecision,
+		streamRetryEnabled: d.streamRetryEnabled,
+		boundedPrefetch:    d.boundedPrefetch,
+		timeOptions:        d.timeOptions,
+		ConnectionImplBase: driverbase.NewConnectionImplBase(&d.DatabaseImplBase),
 	}
 
 	adbcConnection = driverbase.NewConnectionBuilder(conn).

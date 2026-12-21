@@ -81,3 +81,18 @@ func TestNewErrorKeepsCodeUnlessMapped(t *testing.T) {
 	require.Equal(t, adbc.StatusInternal, errorWithSQLState(adbc.StatusInternal, "m", fmt.Errorf("plain")).Code)
 	require.Equal(t, "m: plain", errorWithSQLState(adbc.StatusInternal, "m", fmt.Errorf("plain")).Msg)
 }
+
+func TestClassifyErrorLostSession(t *testing.T) {
+	for _, msg := range []string{
+		"failed to execute query: Invalid SessionHandle: SessionHandle [064d3405]",
+		"failed to execute query: Invalid OperationHandle: OperationHandle [01f0]",
+		"[INVALID_HANDLE.SESSION_CHANGED] The existing Spark server driver instance has restarted. SQLSTATE: HY000",
+	} {
+		t.Run(msg, func(t *testing.T) {
+			got := classifyError("failed to execute query", fmt.Errorf("%s", msg))
+			require.Equal(t, adbc.StatusIO, got.Code)
+			require.Equal(t, sqlStateConnectionDoesNotExist, string(got.SqlState[:]))
+			require.Contains(t, got.Msg, msg)
+		})
+	}
+}

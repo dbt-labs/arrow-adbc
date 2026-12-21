@@ -19,7 +19,10 @@ package databricks
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,7 +81,7 @@ func TestConcurrentOpen(t *testing.T) {
 
 // TestSetOptionConnectTimeout verifies the connect-timeout option parses a Go
 // duration, is stored on the database impl and surfaced via GetOption, and that
-// an unparseable value is rejected.
+// an unparsable value is rejected.
 func TestSetOptionConnectTimeout(t *testing.T) {
 	db := newTestDatabase(t)
 
@@ -153,4 +156,35 @@ func TestUnsetQueryRetryCountAddsNoRetryOption(t *testing.T) {
 
 	assert.Equal(t, len(unsetOpts)+1, len(explicitOpts),
 		"an explicit retry count adds a WithRetries option; an unset one does not")
+}
+
+// sessionConnector counts the sessions a pool opens.
+type sessionConnector struct{ opened atomic.Int32 }
+
+func (c *sessionConnector) Connect(context.Context) (driver.Conn, error) {
+	c.opened.Add(1)
+	return sessionConn{}, nil
+}
+
+func (c *sessionConnector) Driver() driver.Driver { return nil }
+
+type sessionConn struct{}
+
+func (sessionConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
+func (sessionConn) Close() error                        { return nil }
+func (sessionConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
+
+// A closed connection must not hand its session to the next one.
+func TestPoolDoesNotReuseSessions(t *testing.T) {
+	ctx := context.Background()
+	connector := &sessionConnector{}
+	db := withoutIdleSessions(sql.OpenDB(connector))
+	defer func() { require.NoError(t, db.Close()) }()
+
+	for range 2 {
+		c, err := db.Conn(ctx)
+		require.NoError(t, err)
+		require.NoError(t, c.Close())
+	}
+	require.Equal(t, int32(2), connector.opened.Load())
 }

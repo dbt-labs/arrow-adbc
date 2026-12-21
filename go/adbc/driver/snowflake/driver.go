@@ -100,6 +100,20 @@ const (
 	// `nanoseconds_error_on_overflow`: Throws an error when the value will overflow to enforce integrity of the data.
 	// `microseconds`: Limits the max Timestamp precision to microseconds, which is safe for all values.
 	OptionMaxTimestampPrecision = "adbc.snowflake.sql.client_option.max_timestamp_precision"
+	// OptionLosslessTimeUnit, when enabled, returns TIME and TIMESTAMP_*
+	// columns in the coarsest Arrow time unit that holds every fractional digit
+	// of their scale, e.g. milliseconds for TIMESTAMP_NTZ(1) instead of seconds.
+	// Timestamp units are still capped by OptionMaxTimestampPrecision. Disabled
+	// by default: the unit is the one of scale / 3 digits, dropping the digits
+	// beyond it. Can be set on the database, the connection or the statement.
+	OptionLosslessTimeUnit = "adbc.snowflake.sql.client_option.lossless_time_unit"
+	// OptionTimestampTZWithOffset, when enabled, returns TIMESTAMP_TZ columns as
+	// the arrow.timestamp_with_offset canonical extension type, i.e.
+	// struct<timestamp: timestamp[unit, tz=UTC], offset_minutes: int16>, keeping
+	// the time zone offset of each value. Disabled by default: the values are
+	// converted to UTC and their offsets are dropped. Can be set on the
+	// database, the connection or the statement.
+	OptionTimestampTZWithOffset = "adbc.snowflake.sql.client_option.timestamp_tz_with_offset"
 
 	// OptionStreamRetryEnabled controls whether batch reads from Snowflake
 	// use a retry-based approach that buffers entire batches and retries on
@@ -126,6 +140,19 @@ const (
 	OptionOCSPFailOpenMode = "adbc.snowflake.sql.client_option.ocsp_fail_open_mode"
 	// specify the token to use for OAuth or other forms of authentication
 	OptionAuthToken = "adbc.snowflake.sql.client_option.auth_token"
+	// specify the OAuth client id and secret, used by
+	// OptionValueAuthOAuthAuthorizationCode.
+	//
+	// NOTE: gosnowflake rejects an empty client id or secret for the
+	// authorization code flow when validating the config (error 260017), even
+	// though it has a built-in fallback to Snowflake's LOCAL_APPLICATION client
+	// that is only applied later, when the flow runs. To use Snowflake's
+	// built-in "OAuth for local applications" client, callers must therefore
+	// set both options to "LOCAL_APPLICATION" themselves. This can be dropped
+	// once gosnowflake allows the empty values.
+	// https://github.com/snowflakedb/gosnowflake/issues/1867
+	OptionOAuthClientID     = "adbc.snowflake.sql.client_option.oauth_client_id"
+	OptionOAuthClientSecret = "adbc.snowflake.sql.client_option.oauth_client_secret"
 	// specify the OKTAUrl to use for OKTA Authentication
 	OptionAuthOktaUrl = "adbc.snowflake.sql.client_option.okta_url"
 	// Enable a heartbeat in the background to keep the connection session alive.
@@ -167,6 +194,10 @@ const (
 	OptionValueAuthSnowflake = "auth_snowflake"
 	// use OAuth authentication for snowflake connection
 	OptionValueAuthOAuth = "auth_oauth"
+	// use the browser-based OAuth authorization code flow. Requires
+	// OptionOAuthClientID and OptionOAuthClientSecret; set both to
+	// "LOCAL_APPLICATION" to use Snowflake's built-in client.
+	OptionValueAuthOAuthAuthorizationCode = "auth_oauth_authorization_code"
 	// use an external browser to access a FED and perform SSO auth
 	OptionValueAuthExternalBrowser = "auth_ext_browser"
 	// use a native OKTA URL to perform SSO authentication on Okta
@@ -337,11 +368,11 @@ func (d *driverImpl) NewDatabaseWithOptionsContext(
 	defaultAppName := "[ADBC][Go-" + driverVersion + "]"
 
 	db := &databaseImpl{
-		DatabaseImplBase:      dbBase,
-		useHighPrecision:      true,
-		streamRetryEnabled:    false,
-		defaultAppName:        defaultAppName,
-		maxTimestampPrecision: Nanoseconds,
+		DatabaseImplBase:   dbBase,
+		useHighPrecision:   true,
+		streamRetryEnabled: false,
+		defaultAppName:     defaultAppName,
+		timeOptions:        timeOptions{maxTimestampPrecision: Nanoseconds},
 	}
 	if err := db.SetOptions(opts); err != nil {
 		return nil, err

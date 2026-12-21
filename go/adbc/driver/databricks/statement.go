@@ -72,7 +72,31 @@ func errorWithSQLState(code adbc.Status, action string, cause error) adbc.Error 
 	return e
 }
 
+// lostSessionMarkers are the Thrift and error-class forms of a session or operation the server no
+// longer knows, as after a cluster restart:
+// https://docs.databricks.com/aws/en/error-messages/invalid-handle-error-class
+var lostSessionMarkers = []string{"Invalid SessionHandle", "Invalid OperationHandle", "[INVALID_HANDLE.SESSION_"}
+
+// sqlStateConnectionDoesNotExist tells the caller to replace the connection: the server lost its
+// session, so every later query on it fails the same way.
+const sqlStateConnectionDoesNotExist = "08003"
+
+func isLostSession(err error) bool {
+	msg := err.Error()
+	for _, marker := range lostSessionMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func classifyError(action string, err error) adbc.Error {
+	if isLostSession(err) {
+		e := adbc.Error{Code: adbc.StatusIO, Msg: fmt.Sprintf("%s: %v", action, err)}
+		copy(e.SqlState[:], sqlStateConnectionDoesNotExist)
+		return e
+	}
 	code := adbc.StatusInternal
 	var execErr dbsqlerr.DBExecutionError
 	var reqErr dbsqlerr.DBRequestError
