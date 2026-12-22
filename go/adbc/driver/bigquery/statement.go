@@ -131,6 +131,9 @@ type statement struct {
 
 	// Wrap errors with a link to failed job
 	linkFailedJob bool
+
+	jobID              string
+	jobCreationTimeout time.Duration
 }
 
 func (st *statement) GetOptionBytes(key string) ([]byte, error) {
@@ -193,6 +196,8 @@ func (st *statement) GetOption(key string) (string, error) {
 		}
 	case OptionStringQueryParameterMode:
 		return st.parameterMode, nil
+	case OptionStringQueryJobID:
+		return st.jobID, nil
 	case OptionStringQueryDefaultProjectID:
 		return st.queryConfig.DefaultProjectID, nil
 	case OptionStringQueryDefaultDatasetID:
@@ -300,6 +305,8 @@ func (st *statement) GetOptionInt(key string) (int64, error) {
 		return st.queryConfig.MaxBytesBilled, nil
 	case OptionIntQueryJobTimeout:
 		return st.queryConfig.JobTimeout.Milliseconds(), nil
+	case OptionIntQueryJobCreationTimeout:
+		return st.jobCreationTimeout.Milliseconds(), nil
 	case OptionIntQueryResultBufferSize:
 		return int64(st.resultRecordBufferSize), nil
 	case OptionIntQueryPrefetchConcurrency:
@@ -339,6 +346,8 @@ func (st *statement) SetOption(key string, v string) error {
 		} else {
 			return err
 		}
+	case OptionStringQueryJobID:
+		st.jobID = v
 	case OptionStringQueryDefaultProjectID:
 		st.queryConfig.DefaultProjectID = v
 	case OptionStringQueryDefaultDatasetID:
@@ -513,6 +522,8 @@ func (st *statement) SetOptionInt(key string, value int64) error {
 		st.queryConfig.MaxBytesBilled = value
 	case OptionIntQueryJobTimeout:
 		st.queryConfig.JobTimeout = time.Duration(value) * time.Millisecond
+	case OptionIntQueryJobCreationTimeout:
+		st.jobCreationTimeout = time.Duration(value) * time.Millisecond
 	case OptionIntQueryResultBufferSize:
 		st.resultRecordBufferSize = int(value)
 		return nil
@@ -600,7 +611,7 @@ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int6
 	}
 
 	ctx = context.WithValue(ctx, ContextKeyUseStorageApiDisabledClient, st.useStorageApiDisabledClient)
-	return newRecordReader(ctx, st.queryClient(), st.query(), rdr, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st.linkFailedJob)
+	return newRecordReader(ctx, st.queryClient(), st.query(), rdr, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, queryRunOptions{linkFailedJob: st.linkFailedJob, jobID: st.jobID, jobCreationTimeout: st.jobCreationTimeout})
 }
 
 // ExecuteUpdate executes a statement that does not generate a result
@@ -611,8 +622,9 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 		return -1, err
 	}
 
+	opts := queryRunOptions{executeUpdate: true, linkFailedJob: st.linkFailedJob, jobID: st.jobID, jobCreationTimeout: st.jobCreationTimeout}
 	if boundParameters == nil {
-		_, totalRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
+		_, totalRows, err := runQuery(ctx, st.queryClient(), st.query(), opts, st.alloc)
 		if err != nil {
 			return -1, err
 		}
@@ -630,7 +642,7 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 					st.queryConfig.Parameters = parameters
 				}
 
-				_, currentRows, err := runQuery(ctx, st.queryClient(), st.query(), true, st.linkFailedJob, st.alloc)
+				_, currentRows, err := runQuery(ctx, st.queryClient(), st.query(), opts, st.alloc)
 				if err != nil {
 					return -1, err
 				}
@@ -964,6 +976,12 @@ func arrowValueToQueryParameterValue(field arrow.Field, value arrow.Array, i int
 }
 
 func (st *statement) getBoundParameterReader() (array.RecordReader, error) {
+	if st.jobID != "" && (st.paramBinding != nil || st.streamBinding != nil) {
+		return nil, adbc.Error{
+			Code: adbc.StatusInvalidState,
+			Msg:  fmt.Sprintf("%s cannot be used with bound parameters", OptionStringQueryJobID),
+		}
+	}
 	if st.paramBinding != nil {
 		rdr, err := array.NewRecordReader(st.paramBinding.Schema(), []arrow.RecordBatch{st.paramBinding})
 		if err != nil {
