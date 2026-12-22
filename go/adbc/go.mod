@@ -71,7 +71,7 @@ require (
 	gopkg.in/ini.v1 v1.67.0 // indirect
 )
 
-replace github.com/snowflakedb/gosnowflake/v2 => github.com/dbt-labs/gosnowflake/v2 v2.2.1-dbt.1
+replace github.com/snowflakedb/gosnowflake/v2 => github.com/dbt-labs/gosnowflake/v2 v2.2.1-dbt.2
 
 replace github.com/databricks/databricks-sql-go => github.com/dbt-labs/databricks-sql-go v1.14.3
 
