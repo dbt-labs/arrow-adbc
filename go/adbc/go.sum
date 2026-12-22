@@ -122,8 +122,8 @@ github.com/databricks/databricks-sdk-go v0.153.0 h1:TUwofnguU9JzbDFAxSWMVR/5S0nh
 github.com/databricks/databricks-sdk-go v0.153.0/go.mod h1:C5LNgGe6hGuRrTwoxFmuup3XtQQEaqtq0e+K8IFDIS4=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/dbt-labs/databricks-sql-go v1.14.2 h1:Mk129zK7ana4QvGGO61dBrxg0sRbDVtOPMi3B997nAs=
-github.com/dbt-labs/databricks-sql-go v1.14.2/go.mod h1:knb3jMMEf7rYm+Hw0i6NFuYC12WX7jkSQNhuz/D5V1Q=
+github.com/dbt-labs/databricks-sql-go v1.14.3 h1:maIypXPtObo5sxpyN9S3vvvNaCC582sHf6+XvczcBhA=
+github.com/dbt-labs/databricks-sql-go v1.14.3/go.mod h1:knb3jMMEf7rYm+Hw0i6NFuYC12WX7jkSQNhuz/D5V1Q=
 github.com/dbt-labs/gosnowflake v1.17.18 h1:S30AJxzanqvD+hLILMyXuhQIgx1nlRQg7AoBUe/UeUQ=
 github.com/dbt-labs/gosnowflake v1.17.18/go.mod h1:79IJDVgkVXihCnZIdCY1YCibffsfVgnf1380cKYkHS0=
 github.com/dnephin/pflag v1.0.7 h1:oxONGlWxhmUct0YzKTgrpQv9AUA1wtPBn7zuSjJqptk=

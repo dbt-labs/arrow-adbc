@@ -254,3 +254,48 @@ func TestIPCReaderAdapterMultipleStreams(t *testing.T) {
 	assert.Equal(t, 3, batchCount)
 	assert.Equal(t, 300, rowCount)
 }
+
+// mockRowsWithCount is a mockRows that reports a modified-row count, as the rows
+// databricks-sql-go returns from QueryContext do.
+type mockRowsWithCount struct {
+	mockRows
+	rowsAffected int64
+}
+
+func (m *mockRowsWithCount) RowsAffected() int64 { return m.rowsAffected }
+
+// TestIPCReaderAdapterNumModifiedRows checks that the server's modified-row count is
+// in the schema metadata only when the server reported one.
+func TestIPCReaderAdapterNumModifiedRows(t *testing.T) {
+	schema := arrow.NewSchema([]arrow.Field{{Name: "num_affected_rows", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	var schemaBuf bytes.Buffer
+	require.NoError(t, ipc.NewWriter(&schemaBuf, ipc.WithSchema(schema)).Close())
+	newRows := func() mockRows {
+		return mockRows{iterator: &mockIPCStreamIterator{schema: schemaBuf.Bytes()}}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		rows    dbsqlrows.Rows
+		want    string
+		present bool
+	}{
+		{"server reports a count", &mockRowsWithCount{newRows(), 42}, "42", true},
+		{"server reports zero", &mockRowsWithCount{newRows(), 0}, "0", true},
+		{"server reports no count", &mockRowsWithCount{newRows(), -1}, "", false},
+		{"rows without a count", func() *mockRows { r := newRows(); return &r }(), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, err := newIPCReaderAdapter(context.Background(), tc.rows, "test-query-id")
+			require.NoError(t, err)
+			defer reader.Release()
+
+			meta := reader.Schema().Metadata()
+			got, present := meta.GetValue(MetadataKeyDatabricksNumModifiedRows)
+			assert.Equal(t, tc.present, present)
+			assert.Equal(t, tc.want, got)
+			qid, _ := meta.GetValue(MetadataKeyDatabricksQueryID)
+			assert.Equal(t, "test-query-id", qid)
+		})
+	}
+}
