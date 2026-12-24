@@ -168,6 +168,22 @@ func TestTimeOptionsUnits(t *testing.T) {
 	assert.Equal(t, arrow.FixedWidthTypes.Time64us, defaults.timeType(8))
 }
 
+func TestTimeOptionsNativeTemporalEncoding(t *testing.T) {
+	var opts timeOptions
+	assert.Equal(t, adbc.OptionValueDisabled, opts.get(OptionNativeTemporalEncoding))
+
+	require.NoError(t, opts.set(OptionNativeTemporalEncoding, adbc.OptionValueEnabled))
+	assert.True(t, opts.nativeTemporalEncoding)
+	assert.Equal(t, adbc.OptionValueEnabled, opts.get(OptionNativeTemporalEncoding))
+	// the other options are independent
+	assert.Equal(t, adbc.OptionValueDisabled, opts.get(OptionLosslessTimeUnit))
+	assert.Equal(t, adbc.OptionValueDisabled, opts.get(OptionTimestampTZWithOffset))
+
+	require.NoError(t, opts.set(OptionNativeTemporalEncoding, adbc.OptionValueDisabled))
+	assert.False(t, opts.nativeTemporalEncoding)
+	assert.Error(t, opts.set(OptionNativeTemporalEncoding, "maybe"))
+}
+
 func TestConvertTimestamps(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)
